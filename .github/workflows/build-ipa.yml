@@ -49,8 +49,13 @@ jobs:
 
       - name: Install XcodeGen & generate Aeri.xcodeproj
         run: |
-          HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
-          xcodegen generate
+          set -euo pipefail
+          curl -fsSL "https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip" -o /tmp/xcodegen.zip
+          unzip -q /tmp/xcodegen.zip -d /tmp/xcodegen
+          XCODEGEN_BIN=$(find /tmp/xcodegen -type f -name xcodegen | head -n 1)
+          chmod +x "$XCODEGEN_BIN"
+          "$XCODEGEN_BIN" --version
+          "$XCODEGEN_BIN" generate
 
       - name: Run Swift XCTest suite (Aeri Link crypto & protocol)
         run: |
