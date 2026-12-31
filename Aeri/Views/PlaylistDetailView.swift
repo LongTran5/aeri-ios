@@ -13,7 +13,11 @@ struct PlaylistDetailView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 16) {
-                ArtworkView(url: detail?.coverURL.flatMap(URL.init(string:)) ?? summary.artworkURL, cornerRadius: 18)
+                let heroURLs: [URL] = {
+                    let detailURLs = detail?.artworkCandidates ?? []
+                    return detailURLs.isEmpty ? summary.artworkCandidates : detailURLs
+                }()
+                ArtworkView(urls: heroURLs, cornerRadius: 18)
                     .frame(width: 200, height: 200)
                     .shadow(color: .black.opacity(0.45), radius: 18, y: 10)
                     .padding(.top, 10)

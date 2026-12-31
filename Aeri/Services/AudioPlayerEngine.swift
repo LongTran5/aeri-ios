@@ -579,8 +579,44 @@ final class AudioPlayerEngine: ObservableObject {
             return PlayableMedia(url: localURL, loudnessDb: nil, durationMs: track.durationMs > 0 ? track.durationMs : nil, isOffline: true)
         }
 
+        if track.isSoundCloud {
+            let scStream = try await SoundCloudService.shared.resolveAudioStream(
+                trackId: track.id,
+                forceRefresh: forceRefresh
+            )
+            return PlayableMedia(
+                url: scStream.url,
+                loudnessDb: nil,
+                durationMs: scStream.durationMs ?? (track.durationMs > 0 ? track.durationMs : nil),
+                isOffline: false
+            )
+        }
+
+        let targetVideoId: String
+        let preferredDurationMs: Int64?
+        if track.isCatalogExternal {
+            let matched = try await ExternalCatalogService.shared.resolvePlayableMatch(for: track)
+            if matched.isSoundCloud {
+                let scStream = try await SoundCloudService.shared.resolveAudioStream(
+                    trackId: matched.id,
+                    forceRefresh: forceRefresh
+                )
+                return PlayableMedia(
+                    url: scStream.url,
+                    loudnessDb: nil,
+                    durationMs: scStream.durationMs ?? (track.durationMs > 0 ? track.durationMs : nil),
+                    isOffline: false
+                )
+            }
+            targetVideoId = matched.id
+            preferredDurationMs = track.durationMs > 0 ? track.durationMs : nil
+        } else {
+            targetVideoId = track.id
+            preferredDurationMs = nil
+        }
+
         let resolved = try await YouTubeMusicService.shared.resolveAudioStream(
-            videoId: track.id,
+            videoId: targetVideoId,
             forceRefresh: forceRefresh
         )
         let playableURL: URL
@@ -591,7 +627,8 @@ final class AudioPlayerEngine: ObservableObject {
                   let sidxData = try? await YouTubeMusicService.shared.fetchSidxData(for: resolved) {
             let segments = DashSidxParser.parseSidx(data: sidxData, sidxEndOffset: indexRange.end)
             if !segments.isEmpty {
-                let trackId = track.id
+                let activeTrackId = track.id
+                let ytId = targetVideoId
                 playableURL = try await LocalHLSServer.shared.registerOnlineDashStream(
                     mediaURL: resolved.url,
                     userAgent: resolved.userAgent,
@@ -600,7 +637,7 @@ final class AudioPlayerEngine: ObservableObject {
                     segments: segments,
                     urlRefresher: {
                         let refreshed = try await YouTubeMusicService.shared.resolveAudioStream(
-                            videoId: trackId,
+                            videoId: ytId,
                             forceRefresh: true,
                             preferProgressive: true
                         )
@@ -609,7 +646,7 @@ final class AudioPlayerEngine: ObservableObject {
                     onStreamRefused: { [weak self] in
                         Task { @MainActor [weak self] in
                             await YouTubeMusicService.shared.markProgressiveRefused()
-                            guard let self, !isPreload, self.currentTrack?.id == trackId else { return }
+                            guard let self, !isPreload, self.currentTrack?.id == activeTrackId else { return }
                             if self.wantsPlayback && !self.isCrossfading {
                                 self.recoverPlayback(force: true)
                             }
@@ -622,7 +659,7 @@ final class AudioPlayerEngine: ObservableObject {
         } else {
             playableURL = resolved.url
         }
-        return PlayableMedia(url: playableURL, loudnessDb: resolved.loudnessDb, durationMs: resolved.durationMs, isOffline: false)
+        return PlayableMedia(url: playableURL, loudnessDb: resolved.loudnessDb, durationMs: resolved.durationMs ?? preferredDurationMs, isOffline: false)
     }
 
     private func loadCurrentTrack(startPosMs: Int64, autoplay: Bool, isRetry: Bool = false, isRecovery: Bool = false) {

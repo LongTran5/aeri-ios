@@ -40,18 +40,19 @@ final class CoverColorExtractor: ObservableObject {
 
         let trackId = track.id
         let localURL = DownloadManager.shared.localArtworkURL(for: trackId)
-        let remoteURL = track.bestArtworkURL
+        let candidates = track.artworkCandidates
 
         Task { [weak self] in
-            var imageData: Data?
-            if let localURL, let d = try? Data(contentsOf: localURL) {
-                imageData = d
-            } else if let remoteURL, let (d, _) = try? await URLSession.shared.data(from: remoteURL) {
-                imageData = d
+            var uiImage: UIImage?
+            if let localURL, let d = try? Data(contentsOf: localURL), let img = UIImage(data: d) {
+                uiImage = img
+            } else if !candidates.isEmpty {
+                uiImage = await ArtworkImageCache.shared.load(urls: candidates)
             }
-            guard let imageData, let palette = await Task.detached(priority: .utility, operation: {
-                Self.analyze(data: imageData)
-            }).value else { return }
+            guard let cg = uiImage?.cgImage,
+                  let palette = await Task.detached(priority: .utility, operation: {
+                      Self.analyze(cgImage: cg)
+                  }).value else { return }
 
             guard let self else { return }
             self.cache[trackId] = palette
@@ -65,8 +66,7 @@ final class CoverColorExtractor: ObservableObject {
         }
     }
 
-    private nonisolated static func analyze(data: Data) -> CoverPalette? {
-        guard let uiImage = UIImage(data: data), let cg = uiImage.cgImage else { return nil }
+    private nonisolated static func analyze(cgImage cg: CGImage) -> CoverPalette? {
         let side = 24
         var pixels = [UInt8](repeating: 0, count: side * side * 4)
         let cs = CGColorSpaceCreateDeviceRGB()

@@ -21,8 +21,8 @@ final class ArtworkImageCache: @unchecked Sendable {
     private let cache = NSCache<NSString, UIImage>()
 
     private init() {
-        cache.countLimit = 180
-        cache.totalCostLimit = 64 * 1024 * 1024
+        cache.countLimit = 140
+        cache.totalCostLimit = 128 * 1024 * 1024
     }
 
     func image(for key: String) -> UIImage? {
@@ -35,9 +35,12 @@ final class ArtworkImageCache: @unchecked Sendable {
     }
 
     func load(primary: URL?, fallback: URL?) async -> UIImage? {
-        let candidates = [primary, fallback].compactMap { $0 }
+        await load(urls: [primary, fallback].compactMap { $0 })
+    }
+
+    func load(urls: [URL]) async -> UIImage? {
         var seen = Set<String>()
-        for url in candidates {
+        for url in urls {
             let key = url.absoluteString
             if !seen.insert(key).inserted { continue }
             if let hit = image(for: key) { return hit }
@@ -48,6 +51,10 @@ final class ArtworkImageCache: @unchecked Sendable {
             if let (data, resp) = try? await URLSession.shared.data(for: req),
                let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
                let img = UIImage(data: data) {
+                // Skip YouTube's tiny 120x90 grey stub for missing maxresdefault.jpg
+                if url.lastPathComponent == "maxresdefault.jpg" && img.size.width <= 120 {
+                    continue
+                }
                 store(img, for: key)
                 return img
             }
@@ -57,11 +64,10 @@ final class ArtworkImageCache: @unchecked Sendable {
 }
 
 /// Offline-first artwork loader strictly bounded to its proposed container frame.
-/// Supports local offline artwork, fast RAM cache, and automatic fallback URL for playlist covers.
+/// Supports local offline artwork, fast 1200px HD cache, and ordered fallback URLs.
 struct ArtworkView: View {
     let trackId: String?
-    let remoteURL: URL?
-    let fallbackURL: URL?
+    let urls: [URL]
     let cornerRadius: CGFloat
 
     @State private var loadedImage: UIImage?
@@ -69,43 +75,63 @@ struct ArtworkView: View {
 
     init(track: Track, cornerRadius: CGFloat = 10) {
         self.trackId = track.id
-        self.remoteURL = track.bestArtworkURL
-        self.fallbackURL = track.rawArtworkURL
+        self.urls = track.artworkCandidates
+        self.cornerRadius = cornerRadius
+    }
+
+    init(urls: [URL], cornerRadius: CGFloat = 12) {
+        self.trackId = nil
+        self.urls = urls
         self.cornerRadius = cornerRadius
     }
 
     init(url: URL?, cornerRadius: CGFloat = 12) {
         self.trackId = nil
-        self.remoteURL = url
-        self.fallbackURL = nil
+        self.urls = url.map { [$0] } ?? []
         self.cornerRadius = cornerRadius
     }
 
     private var requestKey: String {
-        "\(trackId ?? "")|\(remoteURL?.absoluteString ?? "")|\(fallbackURL?.absoluteString ?? "")"
+        "\(trackId ?? "")|\(urls.map(\.absoluteString).joined(separator: "|"))"
     }
 
-    private var immediateImage: UIImage? {
+    private var primaryCachedImage: UIImage? {
+        if let firstKey = urls.first?.absoluteString,
+           let cached = ArtworkImageCache.shared.image(for: firstKey) {
+            return cached
+        }
+        if let trackId,
+           let localURL = DownloadManager.shared.localArtworkURL(for: trackId),
+           let img = UIImage(contentsOfFile: localURL.path),
+           img.size.width >= 400 {
+            return img
+        }
+        return loadedKey == requestKey ? loadedImage : nil
+    }
+
+    private var previewImage: UIImage? {
+        for url in urls.dropFirst() {
+            if let cached = ArtworkImageCache.shared.image(for: url.absoluteString) {
+                return cached
+            }
+        }
         if let trackId,
            let localURL = DownloadManager.shared.localArtworkURL(for: trackId),
            let img = UIImage(contentsOfFile: localURL.path) {
             return img
         }
-        if let key = remoteURL?.absoluteString, let cached = ArtworkImageCache.shared.image(for: key) {
-            return cached
-        }
-        if let key = fallbackURL?.absoluteString, let cached = ArtworkImageCache.shared.image(for: key) {
-            return cached
-        }
-        return loadedKey == requestKey ? loadedImage : nil
+        return nil
     }
 
     var body: some View {
+        let displayImg = primaryCachedImage ?? previewImage
         Color.clear
             .overlay {
-                if let img = immediateImage {
+                if let img = displayImg {
                     Image(uiImage: img)
                         .resizable()
+                        .interpolation(.high)
+                        .antialiased(true)
                         .scaledToFill()
                 } else {
                     placeholder
@@ -114,8 +140,8 @@ struct ArtworkView: View {
             .clipped()
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             .task(id: requestKey) {
-                guard immediateImage == nil else { return }
-                let img = await ArtworkImageCache.shared.load(primary: remoteURL, fallback: fallbackURL)
+                guard primaryCachedImage == nil, !urls.isEmpty else { return }
+                let img = await ArtworkImageCache.shared.load(urls: urls)
                 if let img {
                     loadedKey = requestKey
                     loadedImage = img
@@ -320,6 +346,15 @@ struct TrackRowView: View {
                             .background(theme.faintText)
                             .clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
                     }
+                    if let source = track.sourceLabel {
+                        Text(source == "SoundCloud" ? "SC" : "SP")
+                            .font(AeriFont.bold(8.5))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 4.5)
+                            .padding(.vertical, 1)
+                            .background(source == "SoundCloud" ? Color.orange.opacity(0.88) : Color.green.opacity(0.82))
+                            .clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
+                    }
                     Text(track.artistLine)
                         .font(AeriFont.regular(13))
                         .foregroundStyle(theme.secondaryText)
@@ -380,7 +415,9 @@ struct TrackRowView: View {
                 Button {
                     let next = !coordinator.downloads.isLiked(track.id)
                     coordinator.downloads.setLiked(track, liked: next)
-                    Task { await YouTubeMusicService.shared.rateSong(videoId: track.id, liked: next) }
+                    if Track.isValidVideoId(track.id) {
+                        Task { await YouTubeMusicService.shared.rateSong(videoId: track.id, liked: next) }
+                    }
                     coordinator.showToast(next ? "Đã thích" : "Đã bỏ thích")
                 } label: {
                     Label(
@@ -470,7 +507,7 @@ struct PlaylistCardView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
-            ArtworkView(url: playlist.artworkURL, cornerRadius: 10)
+            ArtworkView(urls: playlist.artworkCandidates, cornerRadius: 10)
                 .aspectRatio(1, contentMode: .fit)
                 .shadow(color: .black.opacity(theme == .light ? 0.12 : 0.36), radius: 10, y: 5)
 

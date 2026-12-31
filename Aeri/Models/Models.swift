@@ -51,19 +51,59 @@ struct Track: Codable, Identifiable, Hashable, Sendable {
         return joined.isEmpty ? "Unknown Artist" : joined
     }
 
+    var isSoundCloud: Bool {
+        id.hasPrefix("sc:")
+    }
+
+    var soundCloudId: String? {
+        isSoundCloud ? String(id.dropFirst(3)) : nil
+    }
+
+    var isCatalogExternal: Bool {
+        id.hasPrefix("sp:")
+    }
+
+    var sourceLabel: String? {
+        if isSoundCloud { return "SoundCloud" }
+        if isCatalogExternal { return "Spotify" }
+        return nil
+    }
+
     var rawArtworkURL: URL? {
-        if let best = thumbs.max(by: { $0.width < $1.width }) {
-            if let u = URL(string: Track.normalizeImageURL(best.url)) { return u }
+        if let best = thumbs.max(by: { $0.width < $1.width }),
+           let u = URL(string: Track.normalizeImageURL(best.url)) {
+            return u
         }
-        return URL(string: "https://i.ytimg.com/vi/\(id)/hqdefault.jpg")
+        if Track.isValidVideoId(id) {
+            return URL(string: "https://i.ytimg.com/vi/\(id)/hqdefault.jpg")
+        }
+        return nil
+    }
+
+    var artworkCandidates: [URL] {
+        var candidates: [URL] = []
+        if let best = thumbs.max(by: { $0.width < $1.width }) {
+            let upgraded = Track.upgradeArtworkURL(best.url, px: 1200)
+            if let u = URL(string: upgraded) { candidates.append(u) }
+            if let vid = Track.extractYTImgVideoId(from: best.url),
+               let sd = URL(string: "https://i.ytimg.com/vi/\(vid)/sddefault.jpg") {
+                candidates.append(sd)
+            }
+            if let raw = URL(string: Track.normalizeImageURL(best.url)) {
+                candidates.append(raw)
+            }
+        }
+        if Track.isValidVideoId(id) {
+            if let maxres = URL(string: "https://i.ytimg.com/vi/\(id)/maxresdefault.jpg") { candidates.append(maxres) }
+            if let sd = URL(string: "https://i.ytimg.com/vi/\(id)/sddefault.jpg") { candidates.append(sd) }
+            if let hq = URL(string: "https://i.ytimg.com/vi/\(id)/hqdefault.jpg") { candidates.append(hq) }
+        }
+        var seen = Set<String>()
+        return candidates.filter { seen.insert($0.absoluteString).inserted }
     }
 
     var bestArtworkURL: URL? {
-        if let best = thumbs.max(by: { $0.width < $1.width }) {
-            let upgraded = Track.upgradeGoogleThumb(best.url)
-            if let u = URL(string: upgraded) { return u }
-        }
-        return URL(string: "https://i.ytimg.com/vi/\(id)/hqdefault.jpg")
+        artworkCandidates.first
     }
 
     var durationMs: Int64 {
@@ -76,19 +116,75 @@ struct Track: Codable, Identifiable, Hashable, Sendable {
         return trimmed
     }
 
-    /// Only upgrades standard `lh3.googleusercontent.com` square song thumbnails (`=w60-h60-l90-rj`).
-    /// NEVER mutates signed playlist collage URLs (`yt3.googleusercontent.com`, `yt3.ggpht.com`, `-c-`, `-k-`, `-p-`, `=s`)
-    /// which return HTTP 400/403 if size parameters are altered.
-    static func upgradeGoogleThumb(_ raw: String) -> String {
+    static func extractYTImgVideoId(from raw: String) -> String? {
         let normalized = normalizeImageURL(raw)
-        guard normalized.contains("lh3.googleusercontent.com"),
-              !normalized.contains("-c-"),
-              !normalized.contains("-k-"),
-              !normalized.contains("-p-"),
-              let range = normalized.range(of: "=w\\d+-h\\d+-l\\d+-rj$", options: .regularExpression) else {
-            return normalized
+        let markers = ["i.ytimg.com/vi/", "i9.ytimg.com/vi/"]
+        for marker in markers {
+            if let r = normalized.range(of: marker) {
+                let tail = normalized[r.upperBound...]
+                let vid = tail.split(separator: "/").first.map(String.init) ?? ""
+                if isValidVideoId(vid) { return vid }
+            }
         }
-        return normalized.replacingCharacters(in: range, with: "=w544-h544-l90-rj")
+        return nil
+    }
+
+    /// Upgrades image CDN URLs (`lh3.googleusercontent.com`, `yt3.googleusercontent.com`, `yt3.ggpht.com`,
+    /// `i.ytimg.com`, `sndcdn.com`, `mzstatic.com`) to crisp Retina resolution while keeping signed `/pl_c/` collages intact.
+    static func upgradeArtworkURL(_ raw: String, px: Int = 1200) -> String {
+        let normalized = normalizeImageURL(raw)
+
+        if let vid = extractYTImgVideoId(from: normalized) {
+            return "https://i.ytimg.com/vi/\(vid)/maxresdefault.jpg"
+        }
+
+        if normalized.contains("sndcdn.com") {
+            var updated = normalized
+            for suffix in ["-large.", "-t200x200.", "-t300x300.", "-small.", "-badge.", "-tiny.", "-mini."] {
+                updated = updated.replacingOccurrences(of: suffix, with: "-t500x500.")
+            }
+            return updated
+        }
+
+        if normalized.contains("mzstatic.com") {
+            return normalized.replacingOccurrences(
+                of: "/\\d+x\\d+bb\\.",
+                with: "/\(px)x\(px)bb.",
+                options: .regularExpression
+            )
+        }
+
+        if normalized.contains("spotifycdn.com") || normalized.contains("scdn.co") {
+            return normalized
+                .replacingOccurrences(of: "ab67616d00001e02", with: "ab67616d0000b273")
+                .replacingOccurrences(of: "ab67616d00004851", with: "ab67616d0000b273")
+        }
+
+        if (normalized.contains("googleusercontent.com") || normalized.contains("ggpht.com")),
+           !normalized.contains("/pl_c/"),
+           !normalized.contains("?"),
+           let lastSlash = normalized.lastIndex(of: "/"),
+           let lastEq = normalized.lastIndex(of: "="),
+           lastEq > lastSlash {
+            let opts = String(normalized[normalized.index(after: lastEq)...])
+            let base = String(normalized[..<lastEq])
+            let parts = opts.split(separator: "-").map(String.init)
+            let hasCropFlag = parts.contains("p") || parts.contains("c")
+            let wVal = parts.first(where: { $0.hasPrefix("w") }).flatMap { Int($0.dropFirst()) }
+            let hVal = parts.first(where: { $0.hasPrefix("h") }).flatMap { Int($0.dropFirst()) }
+            let hasS = parts.contains(where: { $0.hasPrefix("s") && Int($0.dropFirst()) != nil })
+            let squareCrop = hasCropFlag && (hasS || (wVal != nil && wVal == hVal))
+            let looksResizable = (wVal != nil && hVal != nil) || hasS
+            if looksResizable {
+                return "\(base)=w\(px)-h\(px)\(squareCrop ? "-p" : "")-l90-rj"
+            }
+        }
+
+        return normalized
+    }
+
+    static func upgradeGoogleThumb(_ raw: String) -> String {
+        upgradeArtworkURL(raw, px: 1200)
     }
 
     static func isValidVideoId(_ id: String) -> Bool {
@@ -114,10 +210,23 @@ struct PlaylistSummary: Codable, Identifiable, Hashable, Sendable {
         self.isAlbum = isAlbum
     }
 
+    var artworkCandidates: [URL] {
+        guard let coverURL, !coverURL.isEmpty else { return [] }
+        let rawStr = Track.normalizeImageURL(coverURL)
+        let upgradedStr = Track.upgradeArtworkURL(coverURL, px: 1200)
+        var urls: [URL] = []
+        if upgradedStr != rawStr, let up = URL(string: upgradedStr) {
+            urls.append(up)
+        }
+        if let raw = URL(string: rawStr) {
+            urls.append(raw)
+        }
+        var seen = Set<String>()
+        return urls.filter { seen.insert($0.absoluteString).inserted }
+    }
+
     var artworkURL: URL? {
-        guard let coverURL, !coverURL.isEmpty else { return nil }
-        // Keep exact signed playlist collage / custom cover URL intact (only normalize `//` scheme)
-        return URL(string: Track.normalizeImageURL(coverURL))
+        artworkCandidates.first
     }
 }
 
@@ -127,6 +236,21 @@ struct PlaylistDetail: Sendable {
     let subtitle: String
     let coverURL: String?
     let tracks: [Track]
+
+    var artworkCandidates: [URL] {
+        guard let coverURL, !coverURL.isEmpty else { return [] }
+        let rawStr = Track.normalizeImageURL(coverURL)
+        let upgradedStr = Track.upgradeArtworkURL(coverURL, px: 1200)
+        var urls: [URL] = []
+        if upgradedStr != rawStr, let up = URL(string: upgradedStr) {
+            urls.append(up)
+        }
+        if let raw = URL(string: rawStr) {
+            urls.append(raw)
+        }
+        var seen = Set<String>()
+        return urls.filter { seen.insert($0.absoluteString).inserted }
+    }
 }
 
 // MARK: - Lyrics (Word-Synced & Line-Synced Karaoke)

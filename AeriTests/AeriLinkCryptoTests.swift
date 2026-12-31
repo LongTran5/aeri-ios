@@ -108,4 +108,59 @@ final class AeriLinkCryptoTests: XCTestCase {
         XCTAssertFalse(UpdateManager.isVersion("1.0.0", newerThan: "1.0.0"))
         XCTAssertFalse(UpdateManager.isVersion("0.9.9", newerThan: "1.0.0"))
     }
+
+    func testHDArtworkUpgradesAndPlaylistCollageSafety() {
+        XCTAssertEqual(
+            Track.upgradeArtworkURL("https://yt3.googleusercontent.com/abc123=w120-h120-l90-rj"),
+            "https://yt3.googleusercontent.com/abc123=w1200-h1200-l90-rj"
+        )
+        XCTAssertEqual(
+            Track.upgradeArtworkURL("https://lh3.googleusercontent.com/xyz789=w60-h60-l90-rj"),
+            "https://lh3.googleusercontent.com/xyz789=w1200-h1200-l90-rj"
+        )
+        XCTAssertEqual(
+            Track.upgradeArtworkURL("https://yt3.ggpht.com/artist1=w120-h120-p-l90-rj"),
+            "https://yt3.ggpht.com/artist1=w1200-h1200-p-l90-rj"
+        )
+        XCTAssertEqual(
+            Track.upgradeArtworkURL("https://i.ytimg.com/vi/SqMVXoKijnU/hqdefault.jpg"),
+            "https://i.ytimg.com/vi/SqMVXoKijnU/maxresdefault.jpg"
+        )
+        XCTAssertEqual(
+            Track.upgradeArtworkURL("https://i1.sndcdn.com/artworks-SKF1B67ylKziZb6Y-DGcjzw-large.jpg"),
+            "https://i1.sndcdn.com/artworks-SKF1B67ylKziZb6Y-DGcjzw-t500x500.jpg"
+        )
+        let collage = "https://yt3.googleusercontent.com/pl_c/ALED_signed_hash=w544-h544-l90-rj"
+        XCTAssertEqual(Track.upgradeArtworkURL(collage), collage)
+
+        let ytTrack = Track(
+            id: "SqMVXoKijnU",
+            title: "Wtf Bby I'm Lit",
+            thumbs: [Thumb(url: "https://i.ytimg.com/vi/SqMVXoKijnU/hqdefault.jpg", width: 480, height: 360)]
+        )
+        XCTAssertEqual(ytTrack.artworkCandidates.first?.absoluteString, "https://i.ytimg.com/vi/SqMVXoKijnU/maxresdefault.jpg")
+        XCTAssertTrue(ytTrack.artworkCandidates.contains { $0.absoluteString.contains("sddefault.jpg") })
+    }
+
+    func testSpotifyLinkDetectionAndSourceBadges() {
+        let trackLink = ExternalCatalogService.detectSpotifyLink("https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT?si=xyz")
+        XCTAssertEqual(trackLink?.type, "track")
+        XCTAssertEqual(trackLink?.id, "4cOdK2wGLETKBW3PvgPWqT")
+
+        let plLink = ExternalCatalogService.detectSpotifyLink("https://open.spotify.com/intl-vi/playlist/37i9dQZF1DXcBWIGoYBM5M")
+        XCTAssertEqual(plLink?.type, "playlist")
+        XCTAssertEqual(plLink?.id, "37i9dQZF1DXcBWIGoYBM5M")
+
+        let albumUri = ExternalCatalogService.detectSpotifyLink("spotify:album:4aawyAB9vmqN3uQ7FjRGTy")
+        XCTAssertEqual(albumUri?.type, "album")
+        XCTAssertEqual(albumUri?.id, "4aawyAB9vmqN3uQ7FjRGTy")
+
+        let scTrack = Track(id: "sc:461894841", title: "Khong Ten")
+        XCTAssertTrue(scTrack.isSoundCloud)
+        XCTAssertEqual(scTrack.sourceLabel, "SoundCloud")
+
+        let spTrack = Track(id: "sp:4cOdK2wGLETKBW3PvgPWqT", title: "Never Gonna Give You Up")
+        XCTAssertTrue(spTrack.isCatalogExternal)
+        XCTAssertEqual(spTrack.sourceLabel, "Spotify")
+    }
 }

@@ -15,9 +15,10 @@ actor LyricsService {
         let cleanTitle = stripTitleNoise(track.title)
         let primaryArtist = stripArtistNoise(track.artistLine)
         let songMs = (effectiveDurSec ?? 0) > 0 ? (effectiveDurSec! * 1000) : 240_000
+        let ytId = Track.isValidVideoId(track.id) ? track.id : ""
 
         // 1. Unison public community lyrics (true syllable / word-synced TTML)
-        if let unison = await fetchUnison(videoId: track.id, title: cleanTitle, artist: primaryArtist, durationSec: effectiveDurSec ?? 0, songMs: songMs),
+        if let unison = await fetchUnison(videoId: ytId, title: cleanTitle, artist: primaryArtist, durationSec: effectiveDurSec ?? 0, songMs: songMs),
            !unison.synced.isEmpty {
             cache[cacheKey] = unison
             return unison
@@ -34,7 +35,7 @@ actor LyricsService {
         }
 
         // 3. YouTube Music own timed & plain lyrics (`ANDROID_MUSIC` MPLY + `WEB_REMIX` fallback)
-        if let ytm = await YouTubeMusicService.shared.fetchYouTubeLyrics(videoId: track.id) {
+        if !ytId.isEmpty, let ytm = await YouTubeMusicService.shared.fetchYouTubeLyrics(videoId: ytId) {
             if !ytm.synced.isEmpty {
                 let normalized = finalizeLines(ytm.synced, songMs: songMs)
                 let payload = LyricsPayload(synced: normalized, plain: ytm.plain, source: "YouTube Music", isWordSynced: false)
@@ -56,12 +57,15 @@ actor LyricsService {
 
     private func fetchUnison(videoId: String, title: String, artist: String, durationSec: Int, songMs: Int) async -> LyricsPayload? {
         var comps = URLComponents(string: "https://unison.betterlyrics.org/lyrics")
-        comps?.queryItems = [
-            URLQueryItem(name: "v", value: videoId),
+        var qItems: [URLQueryItem] = [
             URLQueryItem(name: "song", value: title),
             URLQueryItem(name: "artist", value: artist),
             URLQueryItem(name: "duration", value: String(durationSec)),
         ]
+        if !videoId.isEmpty {
+            qItems.insert(URLQueryItem(name: "v", value: videoId), at: 0)
+        }
+        comps?.queryItems = qItems
         guard let url = comps?.url else { return nil }
         var req = URLRequest(url: url)
         req.setValue("AeriIOS/1.1", forHTTPHeaderField: "User-Agent")

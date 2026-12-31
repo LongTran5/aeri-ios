@@ -76,14 +76,24 @@ final class DownloadManager: ObservableObject {
     // MARK: - Download Track & Playlist
 
     func download(_ track: Track) async -> Bool {
+        if track.isSoundCloud { return false }
         if isDownloaded(track.id) { return true }
         if downloadingIds.contains(track.id) { return false }
         downloadingIds.insert(track.id)
         defer { downloadingIds.remove(track.id) }
 
         do {
+            let targetVideoId: String
+            if track.isCatalogExternal {
+                let matched = try await ExternalCatalogService.shared.resolvePlayableMatch(for: track)
+                guard Track.isValidVideoId(matched.id) else { return false }
+                targetVideoId = matched.id
+            } else {
+                targetVideoId = track.id
+            }
+
             let resolved = try await YouTubeMusicService.shared.resolveAudioStream(
-                videoId: track.id,
+                videoId: targetVideoId,
                 forceRefresh: false,
                 preferProgressive: true
             )

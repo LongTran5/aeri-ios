@@ -26,6 +26,8 @@ struct NowPlayingView: View {
     @State private var dismissDragY: CGFloat = 0
     @State private var coverDragX: CGFloat = 0
     @State private var showDeviceSheet: Bool = false
+    @State private var showZoomedCover: Bool = false
+    @GestureState private var coverZoomScale: CGFloat = 1.0
 
     private var theme: AeriTheme { coordinator.themeManager.theme }
 
@@ -112,6 +114,9 @@ struct NowPlayingView: View {
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }
+        .fullScreenCover(isPresented: $showZoomedCover) {
+            zoomedArtworkOverlay
+        }
     }
 
     // MARK: - Top Header Bar
@@ -196,7 +201,9 @@ struct NowPlayingView: View {
                 if let track = coordinator.activeTrack {
                     Button {
                         Task {
-                            if coordinator.downloads.isDownloaded(track.id) {
+                            if track.isSoundCloud {
+                                coordinator.showToast("Nhạc SoundCloud hiện chỉ hỗ trợ nghe trực tuyến")
+                            } else if coordinator.downloads.isDownloaded(track.id) {
                                 coordinator.showToast("Bài hát đã lưu Offline")
                             } else {
                                 coordinator.showToast("Đang tải Offline...")
@@ -259,6 +266,12 @@ struct NowPlayingView: View {
             .shadow(color: .black.opacity(0.55), radius: 34, y: 18)
             .animation(.spring(response: 0.44, dampingFraction: 0.76), value: coordinator.activeIsPlaying)
             .animation(.easeInOut(duration: 0.45), value: coordinator.activeTrack?.id)
+            .onTapGesture {
+                if coordinator.activeTrack != nil {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    showZoomedCover = true
+                }
+            }
             .gesture(
                 DragGesture(minimumDistance: 18)
                     .onChanged { val in
@@ -684,7 +697,9 @@ struct NowPlayingView: View {
                 Button {
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     Task {
-                        if downloaded {
+                        if track.isSoundCloud {
+                            coordinator.showToast("Nhạc SoundCloud hiện chỉ hỗ trợ nghe trực tuyến")
+                        } else if downloaded {
                             coordinator.showToast("Đã có sẵn Offline")
                         } else {
                             coordinator.showToast("Đang tải Offline...")
@@ -728,6 +743,73 @@ struct NowPlayingView: View {
             .accessibilityLabel("Hàng đợi")
         }
     }
+
+    @ViewBuilder
+    private var zoomedArtworkOverlay: some View {
+        GeometryReader { geo in
+            let side = min(geo.size.width - 24, geo.size.height * 0.66)
+            ZStack {
+                Color.black.ignoresSafeArea()
+                    .onTapGesture { showZoomedCover = false }
+
+                VStack(spacing: 18) {
+                    HStack {
+                        Text("Ảnh bìa HD")
+                            .font(AeriFont.medium(13))
+                            .foregroundStyle(.white.opacity(0.55))
+                        Spacer()
+                        Button {
+                            showZoomedCover = false
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 15, weight: .bold))
+                                .foregroundStyle(.white)
+                                .frame(width: 36, height: 36)
+                                .background(Color.white.opacity(0.14))
+                                .clipShape(Circle())
+                        }
+                    }
+                    .padding(.horizontal, 20)
+
+                    Spacer()
+
+                    if let track = coordinator.activeTrack {
+                        ArtworkView(track: track, cornerRadius: 18)
+                            .frame(width: side, height: side)
+                            .scaleEffect(max(1.0, min(3.0, coverZoomScale)))
+                            .shadow(color: .black.opacity(0.75), radius: 30, y: 12)
+                            .gesture(
+                                MagnificationGesture()
+                                    .updating($coverZoomScale) { val, state, _ in
+                                        state = val
+                                    }
+                            )
+
+                        VStack(spacing: 4) {
+                            Text(track.title)
+                                .font(AeriFont.bold(19))
+                                .foregroundStyle(.white)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.center)
+                            Text(track.artistLine)
+                                .font(AeriFont.medium(14.5))
+                                .foregroundStyle(.white.opacity(0.68))
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 24)
+                    }
+
+                    Spacer()
+
+                    Text("Chạm ra ngoài để đóng • Chụm 2 ngón để phóng to")
+                        .font(AeriFont.regular(12))
+                        .foregroundStyle(.white.opacity(0.45))
+                        .padding(.bottom, 16)
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
 }
 
 // MARK: - True Interactive Apple Music / Spotify Synced Lyrics View
@@ -740,6 +822,7 @@ private struct AeriKaraokeLyricsView: View {
     @State private var clockMs: Int = 0
     @State private var lastScrolledIndex: Int = -1
     @State private var isUserBrowsing: Bool = false
+    @State private var resumeScrollTask: Task<Void, Never>?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -833,76 +916,133 @@ private struct AeriKaraokeLyricsView: View {
                     Spacer()
                 }
             } else if let payload = coordinator.currentLyrics, !payload.synced.isEmpty {
-                // Keep ScrollViewReader completely OUTSIDE any TimelineView so Button taps & scrolling NEVER get cancelled!
+                // Keep ScrollViewReader completely OUTSIDE any TimelineView, and use eager VStack + anchor: .center
+                // so scrollTo reliably tracks offscreen lines smoothly as music plays!
                 let activeIdx = payload.synced.lastIndex(where: { $0.timeMs <= clockMs }) ?? -1
 
                 ScrollViewReader { proxy in
-                    ScrollView(showsIndicators: false) {
-                        LazyVStack(alignment: .leading, spacing: 18) {
-                            Spacer().frame(height: 16)
+                    ZStack(alignment: .bottomTrailing) {
+                        ScrollView(showsIndicators: false) {
+                            VStack(alignment: .leading, spacing: 20) {
+                                Spacer().frame(height: 56)
 
-                            ForEach(Array(payload.synced.enumerated()), id: \.offset) { idx, line in
-                                let dist = activeIdx >= 0 ? abs(idx - activeIdx) : idx
-                                let isActive = (idx == activeIdx)
-                                let isPast = (activeIdx >= 0 && idx < activeIdx)
+                                ForEach(Array(payload.synced.enumerated()), id: \.offset) { idx, line in
+                                    let dist = activeIdx >= 0 ? abs(idx - activeIdx) : idx
+                                    let isActive = (idx == activeIdx)
+                                    let isPast = (activeIdx >= 0 && idx < activeIdx)
 
-                                Button {
-                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                    isUserBrowsing = false
-                                    let targetMs = Int64(max(0, line.timeMs - coordinator.lyricsOffsetMs))
-                                    clockMs = line.timeMs + 10
-                                    coordinator.seek(toMs: targetMs)
-                                    if !coordinator.activeIsPlaying {
-                                        coordinator.togglePlayPause()
+                                    Button {
+                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                        resumeScrollTask?.cancel()
+                                        isUserBrowsing = false
+                                        let targetMs = Int64(max(0, line.timeMs - coordinator.lyricsOffsetMs))
+                                        clockMs = line.timeMs + 10
+                                        coordinator.seek(toMs: targetMs)
+                                        if !coordinator.activeIsPlaying {
+                                            coordinator.togglePlayPause()
+                                        }
+                                        scrollToLine(idx, proxy: proxy, animated: true)
+                                    } label: {
+                                        AeriLyricRow(
+                                            line: line,
+                                            clockMs: clockMs,
+                                            isActive: isActive,
+                                            isPast: isPast,
+                                            distance: dist,
+                                            blurEnabled: blurEnabled && !isUserBrowsing
+                                        )
+                                        .padding(.vertical, 4)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .contentShape(Rectangle())
                                     }
-                                    lastScrolledIndex = idx
-                                    withAnimation(.easeInOut(duration: 0.35)) {
-                                        proxy.scrollTo(idx, anchor: UnitPoint(x: 0.5, y: 0.34))
-                                    }
-                                } label: {
-                                    AeriLyricRow(
-                                        line: line,
-                                        clockMs: clockMs,
-                                        isActive: isActive,
-                                        isPast: isPast,
-                                        distance: dist,
-                                        blurEnabled: blurEnabled && !isUserBrowsing
-                                    )
-                                    .padding(.vertical, 4)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .contentShape(Rectangle())
+                                    .buttonStyle(AeriLyricTapStyle())
+                                    .id(idx)
                                 }
-                                .buttonStyle(AeriLyricTapStyle())
-                                .id(idx)
+
+                                Text("Nguồn: \(payload.source)")
+                                    .font(AeriFont.regular(11.5))
+                                    .foregroundStyle(.white.opacity(0.32))
+                                    .padding(.top, 20)
+
+                                Spacer().frame(height: 240)
                             }
-
-                            Text("Nguồn: \(payload.source)")
-                                .font(AeriFont.regular(11.5))
-                                .foregroundStyle(.white.opacity(0.32))
-                                .padding(.top, 20)
-
-                            Spacer().frame(height: 120)
+                            .padding(.horizontal, 24)
+                            .frame(width: width, alignment: .leading)
                         }
-                        .padding(.horizontal, 24)
-                        .frame(width: width, alignment: .leading)
+                        .simultaneousGesture(
+                            DragGesture(minimumDistance: 12)
+                                .onChanged { _ in
+                                    pauseAutoScrollForBrowsing()
+                                }
+                        )
+
+                        if isUserBrowsing && activeIdx >= 0 {
+                            Button {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                resumeScrollTask?.cancel()
+                                isUserBrowsing = false
+                                scrollToLine(activeIdx, proxy: proxy, animated: true)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "arrow.down.to.line")
+                                        .font(.system(size: 12, weight: .bold))
+                                    Text("Theo nhạc")
+                                        .font(AeriFont.semibold(12.5))
+                                }
+                                .foregroundStyle(.black)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .background(Color.white.opacity(0.92))
+                                .clipShape(Capsule())
+                                .shadow(color: .black.opacity(0.35), radius: 10, y: 4)
+                            }
+                            .padding(.trailing, 20)
+                            .padding(.bottom, 16)
+                            .transition(.opacity.combined(with: .scale(scale: 0.9)))
+                        }
                     }
                     .onChange(of: activeIdx) { _, newIdx in
                         guard newIdx >= 0, newIdx != lastScrolledIndex, !isUserBrowsing else { return }
-                        lastScrolledIndex = newIdx
-                        withAnimation(.easeInOut(duration: 0.42)) {
-                            proxy.scrollTo(newIdx, anchor: UnitPoint(x: 0.5, y: 0.34))
+                        scrollToLine(newIdx, proxy: proxy, animated: true)
+                    }
+                    .onChange(of: isUserBrowsing) { _, browsing in
+                        if !browsing && activeIdx >= 0 {
+                            scrollToLine(activeIdx, proxy: proxy, animated: true)
                         }
                     }
                     .onAppear {
+                        resumeScrollTask?.cancel()
+                        isUserBrowsing = false
+                        lastScrolledIndex = -1
                         syncClockNow(payload: payload)
                         let initial = payload.synced.lastIndex(where: { $0.timeMs <= clockMs }) ?? -1
                         if initial >= 0 {
-                            lastScrolledIndex = initial
-                            proxy.scrollTo(initial, anchor: UnitPoint(x: 0.5, y: 0.34))
+                            DispatchQueue.main.async {
+                                scrollToLine(initial, proxy: proxy, animated: false)
+                            }
+                        }
+                    }
+                    .onChange(of: coordinator.activeTrack?.id) { _, _ in
+                        resumeScrollTask?.cancel()
+                        isUserBrowsing = false
+                        lastScrolledIndex = -1
+                        syncClockNow(payload: payload)
+                    }
+                    .onChange(of: payload.synced.count) { _, _ in
+                        lastScrolledIndex = -1
+                        syncClockNow(payload: payload)
+                        let cur = payload.synced.lastIndex(where: { $0.timeMs <= clockMs }) ?? -1
+                        if cur >= 0 {
+                            DispatchQueue.main.async {
+                                scrollToLine(cur, proxy: proxy, animated: false)
+                            }
                         }
                     }
                 }
                 .onChange(of: coordinator.activePositionMs) { _, _ in
+                    syncClockNow(payload: payload)
+                }
+                .onChange(of: coordinator.lyricsOffsetMs) { _, _ in
                     syncClockNow(payload: payload)
                 }
                 .task(id: "\(coordinator.activeTrack?.id ?? "")|\(coordinator.activeIsPlaying)|\(coordinator.lyricsOffsetMs)") {
@@ -966,6 +1106,34 @@ private struct AeriKaraokeLyricsView: View {
     private func syncClockNow(payload: LyricsPayload) {
         let leadMs = payload.isWordSynced ? 120 : 80
         clockMs = Int(coordinator.livePositionMs()) + leadMs + coordinator.lyricsOffsetMs
+    }
+
+    private func scrollToLine(_ idx: Int, proxy: ScrollViewProxy, animated: Bool) {
+        guard idx >= 0 else { return }
+        lastScrolledIndex = idx
+        if animated {
+            withAnimation(.spring(response: 0.55, dampingFraction: 0.88)) {
+                proxy.scrollTo(idx, anchor: .center)
+            }
+        } else {
+            proxy.scrollTo(idx, anchor: .center)
+        }
+    }
+
+    private func pauseAutoScrollForBrowsing() {
+        if !isUserBrowsing {
+            withAnimation(.easeOut(duration: 0.2)) {
+                isUserBrowsing = true
+            }
+        }
+        resumeScrollTask?.cancel()
+        resumeScrollTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 4_500_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.2)) {
+                isUserBrowsing = false
+            }
+        }
     }
 }
 

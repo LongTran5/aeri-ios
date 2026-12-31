@@ -358,12 +358,31 @@ final class AppCoordinator: ObservableObject {
         let selected = tracks[startIndex]
 
         if isControllingPC {
+            if selected.isSoundCloud {
+                showToast("Nhạc SoundCloud hiện phát trực tiếp trên iPhone")
+                deviceMode = .phone
+                manualModeChosen = true
+                audio.loadQueue(tracks, startIndex: startIndex, startPosMs: 0, autoplay: true, title: title)
+                ensureLyricsLoaded()
+                return
+            }
             Task {
-                var fullList = tracks
-                if fetchRadioIfSingle && tracks.count == 1,
-                   let radio = try? await YouTubeMusicService.shared.fetchRadio(videoId: selected.id),
+                var resolvedList = tracks
+                if selected.isCatalogExternal {
+                    if let matched = try? await ExternalCatalogService.shared.resolvePlayableMatch(for: selected),
+                       Track.isValidVideoId(matched.id) {
+                        resolvedList[startIndex] = matched
+                    } else {
+                        showToast("Không chuyển được bài này sang máy tính")
+                        return
+                    }
+                }
+                var fullList = resolvedList
+                let activeId = resolvedList[startIndex].id
+                if fetchRadioIfSingle && tracks.count == 1, Track.isValidVideoId(activeId),
+                   let radio = try? await YouTubeMusicService.shared.fetchRadio(videoId: activeId),
                    radio.count > 1 {
-                    fullList = [selected] + radio.filter { $0.id != selected.id }
+                    fullList = [resolvedList[startIndex]] + radio.filter { $0.id != activeId }
                 }
                 let transfer = LinkQueueTransfer(
                     items: fullList,
@@ -391,9 +410,22 @@ final class AppCoordinator: ObservableObject {
 
         if fetchRadioIfSingle && tracks.count == 1 {
             Task {
-                if let radio = try? await YouTubeMusicService.shared.fetchRadio(videoId: selected.id),
-                   audio.currentTrack?.id == selected.id {
-                    let extras = radio.filter { $0.id != selected.id }
+                let currentId = selected.id
+                if selected.isSoundCloud {
+                    let related = await SoundCloudService.shared.fetchRelated(trackId: currentId)
+                    if audio.currentTrack?.id == currentId && !related.isEmpty {
+                        audio.appendTracks(related.filter { $0.id != currentId })
+                    }
+                } else if selected.isCatalogExternal {
+                    if let matched = try? await ExternalCatalogService.shared.resolvePlayableMatch(for: selected),
+                       Track.isValidVideoId(matched.id),
+                       let radio = try? await YouTubeMusicService.shared.fetchRadio(videoId: matched.id),
+                       audio.currentTrack?.id == currentId {
+                        audio.appendTracks(radio.filter { $0.id != matched.id && $0.id != currentId })
+                    }
+                } else if let radio = try? await YouTubeMusicService.shared.fetchRadio(videoId: currentId),
+                          audio.currentTrack?.id == currentId {
+                    let extras = radio.filter { $0.id != currentId }
                     audio.appendTracks(extras)
                 }
             }
@@ -450,7 +482,9 @@ final class AppCoordinator: ObservableObject {
             Task { try? await link.sendCommand("like", params: ["value": nextVal]) }
         } else {
             downloads.setLiked(track, liked: nextVal)
-            Task { await YouTubeMusicService.shared.rateSong(videoId: track.id, liked: nextVal) }
+            if Track.isValidVideoId(track.id) {
+                Task { await YouTubeMusicService.shared.rateSong(videoId: track.id, liked: nextVal) }
+            }
             reportPhoneStateToDesktop()
         }
     }
@@ -462,7 +496,9 @@ final class AppCoordinator: ObservableObject {
             Task { try? await link.sendCommand("dislike", params: ["value": nextVal]) }
         } else {
             downloads.setDisliked(track, disliked: nextVal)
-            Task { await YouTubeMusicService.shared.dislikeSong(videoId: track.id, disliked: nextVal) }
+            if Track.isValidVideoId(track.id) {
+                Task { await YouTubeMusicService.shared.dislikeSong(videoId: track.id, disliked: nextVal) }
+            }
             reportPhoneStateToDesktop()
         }
     }
@@ -552,6 +588,12 @@ final class AppCoordinator: ObservableObject {
             return
         }
         manualModeChosen = true
+        if !controlOnly && deviceMode == .phone,
+           let cur = audio.currentTrack,
+           (cur.isSoundCloud || cur.isCatalogExternal) {
+            showToast("Nhạc SoundCloud/Spotify hiện phát trực tiếp trên iPhone (Aeri PC chỉ nhận bài YouTube Music)")
+            return
+        }
         if !controlOnly && deviceMode == .phone && !audio.queue.isEmpty && audio.currentTrack != nil {
             let transfer = LinkQueueTransfer(
                 items: audio.queue,

@@ -150,7 +150,7 @@ jobs:
           else
             gh release create "$TAG" "$IPA" \
               --title "Aeri iOS ${TAG}" \
-              --notes "Aeri iOS ${TAG}: Sửa triệt để lỗi nhạc tự dừng giữa bài (~1:00-1:09) do YouTube chặn luồng IOS sau 1 MB — chuyển sang bộ giải luồng VISIONOS + IOS_PRODUCER giống hệt Aeri PC (phát trọn 100% bài và tua tự do sau khi chuyển từ PC sang iPhone), bổ sung tự chuyển dự phòng sang HLS thuần âm thanh 234 nếu nhà mạng bị chặn 403, chọn đúng bản âm thanh gốc cho video lồng tiếng, và tải Offline trọn vẹn không bị cắt cụt."
+              --notes "Aeri iOS ${TAG}: Nâng cấp ảnh bìa HD 1200x1200 sắc nét (hết bể pixel trên yt3/lh3/ytimg + chạm vào ảnh bìa để phóng to toàn màn hình), sửa lời bài hát tự động cuộn mượt theo nhạc (kèm nút Theo nhạc khi lướt xem trước), và bổ sung tìm kiếm đa nguồn YouTube Music + SoundCloud (phát trực tiếp) + Spotify (dán link Spotify / tìm kho nhạc Studio)."
           fi
 
           python3 scripts/update-feed.py "$VER" "$DATE" "$DL_URL" "$SIZE" "$ICON_URL"
