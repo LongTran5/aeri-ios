@@ -14,6 +14,14 @@
       "tintColor": "#FF4E45",
       "versions": [
         {
+          "version": "1.2.4",
+          "date": "2026-12-31T11:27:27Z",
+          "localizedDescription": "Phiên bản Aeri iOS v1.2.4 — nghe YouTube Music độc lập, tải Offline .m4a và đồng bộ Aeri Link với PC.",
+          "downloadURL": "https://github.com/LongTran5/aeri-ios/releases/download/v1.2.4/Aeri-iOS.ipa",
+          "size": 2373554,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.2.3",
           "date": "2026-12-31T10:55:08Z",
           "localizedDescription": "Phiên bản Aeri iOS v1.2.3 — nghe YouTube Music độc lập, tải Offline .m4a và đồng bộ Aeri Link với PC.",
