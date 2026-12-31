@@ -85,37 +85,60 @@ struct SettingsView: View {
                 }
             }
 
-            // 3. Spotify-style Smart AutoMix & Volume Leveling
+            // 3. Hi-Fi Mastering EQ & DJ AutoMix
             Section {
-                Toggle("AutoMix — Trộn chuyển bài mượt", isOn: Binding(
+                Picker("Chất âm & EQ", selection: Binding(
+                    get: { coordinator.themeManager.soundProfile },
+                    set: {
+                        coordinator.themeManager.soundProfile = $0
+                        coordinator.audio.refreshAudioSettings()
+                    }
+                )) {
+                    ForEach(SoundProfile.allCases) { p in
+                        Text(p.displayName).tag(p)
+                    }
+                }
+
+                Toggle("AutoMix — Trộn chuyển bài", isOn: Binding(
                     get: { coordinator.themeManager.autoMixEnabled },
                     set: { coordinator.themeManager.autoMixEnabled = $0 }
                 ))
 
                 if coordinator.themeManager.autoMixEnabled {
-                    Picker("Thời gian chuyển tiếp", selection: Binding(
-                        get: { coordinator.themeManager.crossfadeSeconds },
-                        set: { coordinator.themeManager.crossfadeSeconds = $0 }
+                    Picker("Phong cách trộn nhạc", selection: Binding(
+                        get: { coordinator.themeManager.autoMixStyle },
+                        set: { coordinator.themeManager.autoMixStyle = $0 }
                     )) {
-                        Text("3 giây").tag(3.0)
-                        Text("5 giây (Khuyên dùng)").tag(5.0)
-                        Text("8 giây").tag(8.0)
-                        Text("10 giây").tag(10.0)
-                        Text("12 giây").tag(12.0)
+                        ForEach(AutoMixStyle.allCases) { st in
+                            Text(st.displayName).tag(st)
+                        }
+                    }
+
+                    if coordinator.themeManager.autoMixStyle != .quickCut {
+                        Picker("Thời gian chuyển tiếp", selection: Binding(
+                            get: { coordinator.themeManager.crossfadeSeconds },
+                            set: { coordinator.themeManager.crossfadeSeconds = $0 }
+                        )) {
+                            Text("3 giây").tag(3.0)
+                            Text("5 giây (Khuyên dùng)").tag(5.0)
+                            Text("8 giây").tag(8.0)
+                            Text("10 giây").tag(10.0)
+                            Text("12 giây").tag(12.0)
+                        }
                     }
                 }
 
-                Toggle("Cân bằng âm lượng giữa các bài", isOn: Binding(
+                Toggle("Cân bằng âm lượng thông minh", isOn: Binding(
                     get: { coordinator.themeManager.normalizeVolume },
                     set: {
                         coordinator.themeManager.normalizeVolume = $0
-                        coordinator.audio.refreshLoudnessGain()
+                        coordinator.audio.refreshAudioSettings()
                     }
                 ))
             } header: {
-                Text("Chuyển bài AutoMix & Âm lượng")
+                Text("Âm thanh Hi-Fi & AutoMix DJ")
             } footer: {
-                Text("Tự động tải trước bài kế tiếp, cân bằng âm lượng chuẩn -14 LUFS (giống Spotify) và hòa âm mượt giữa cuối bài cũ với đầu bài mới.")
+                Text("Bộ xử lý 10-band EQ + Mastering Limiter làm âm thanh đầy đặn, tách bạch hơn. Smart DJ tự cắt khoảng lặng đầu/cuối, đổi dải bass mượt và khớp nhịp giữa 2 bài.")
             }
 
             // 4. Appearance & Aeri Effects

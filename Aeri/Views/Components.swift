@@ -14,15 +14,34 @@ struct AeriScaleButtonStyle: ButtonStyle {
     }
 }
 
-/// Shared in-memory artwork cache with automatic fallback URL support so signed YouTube Music
-/// playlist collages & song covers load reliably without flashing or blank thumbnails.
+/// Shared in-memory + 150MB disk artwork cache with in-flight request deduplication & background prefetching
+/// so skipping songs shows 1200x1200 HD covers in 0ms without re-downloading.
 final class ArtworkImageCache: @unchecked Sendable {
     static let shared = ArtworkImageCache()
     private let cache = NSCache<NSString, UIImage>()
+    private let lock = NSLock()
+    private var inFlight: [String: Task<UIImage?, Never>] = [:]
+    private let session: URLSession
 
     private init() {
         cache.countLimit = 140
         cache.totalCostLimit = 128 * 1024 * 1024
+        let cfg = URLSessionConfiguration.default
+        cfg.urlCache = URLCache(
+            memoryCapacity: 32 * 1024 * 1024,
+            diskCapacity: 150 * 1024 * 1024,
+            diskPath: "aeri_artwork_cache"
+        )
+        cfg.requestCachePolicy = .returnCacheDataElseLoad
+        cfg.timeoutIntervalForRequest = 12
+        cfg.httpMaximumConnectionsPerHost = 6
+        self.session = URLSession(configuration: cfg)
+    }
+
+    private func withLock<T>(_ body: () -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return body()
     }
 
     func image(for key: String) -> UIImage? {
@@ -39,27 +58,62 @@ final class ArtworkImageCache: @unchecked Sendable {
     }
 
     func load(urls: [URL]) async -> UIImage? {
-        var seen = Set<String>()
-        for url in urls {
-            let key = url.absoluteString
-            if !seen.insert(key).inserted { continue }
-            if let hit = image(for: key) { return hit }
+        guard let primaryKey = urls.first?.absoluteString else { return nil }
+        if let hit = image(for: primaryKey) { return hit }
 
-            var req = URLRequest(url: url)
-            req.timeoutInterval = 12
-            req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
-            if let (data, resp) = try? await URLSession.shared.data(for: req),
-               let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
-               let img = UIImage(data: data) {
-                // Skip YouTube's tiny 120x90 grey stub for missing maxresdefault.jpg
-                if url.lastPathComponent == "maxresdefault.jpg" && img.size.width <= 120 {
-                    continue
+        let task: Task<UIImage?, Never> = withLock {
+            if let existing = inFlight[primaryKey] {
+                return existing
+            }
+            let created = Task<UIImage?, Never> { [self] in
+                defer {
+                    self.withLock {
+                        _ = self.inFlight.removeValue(forKey: primaryKey)
+                    }
                 }
-                store(img, for: key)
-                return img
+                var seen = Set<String>()
+                for url in urls {
+                    let key = url.absoluteString
+                    if !seen.insert(key).inserted { continue }
+                    if let hit = self.image(for: key) {
+                        self.store(hit, for: primaryKey)
+                        return hit
+                    }
+
+                    var req = URLRequest(url: url)
+                    req.timeoutInterval = 12
+                    req.cachePolicy = .returnCacheDataElseLoad
+                    req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+                    if let (data, resp) = try? await self.session.data(for: req),
+                       let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                       let img = UIImage(data: data) {
+                        // Skip YouTube's tiny 120x90 grey stub for missing maxresdefault.jpg
+                        if url.lastPathComponent == "maxresdefault.jpg" && img.size.width <= 120 {
+                            continue
+                        }
+                        self.store(img, for: key)
+                        self.store(img, for: primaryKey)
+                        return img
+                    }
+                }
+                return nil
+            }
+            inFlight[primaryKey] = created
+            return created
+        }
+        return await task.value
+    }
+
+    /// Pre-warms HD artwork for upcoming/previous tracks in background so skips display covers instantaneously.
+    func prefetch(tracks: [Track]) {
+        for track in tracks.prefix(5) {
+            let candidates = track.artworkCandidates
+            guard let firstKey = candidates.first?.absoluteString,
+                  image(for: firstKey) == nil else { continue }
+            Task(priority: .utility) { [self] in
+                _ = await self.load(urls: candidates)
             }
         }
-        return nil
     }
 }
 
@@ -139,6 +193,7 @@ struct ArtworkView: View {
             }
             .clipped()
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .animation(.easeOut(duration: 0.16), value: loadedKey)
             .task(id: requestKey) {
                 guard primaryCachedImage == nil, !urls.isEmpty else { return }
                 let img = await ArtworkImageCache.shared.load(urls: urls)

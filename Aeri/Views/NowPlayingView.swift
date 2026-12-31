@@ -26,6 +26,7 @@ struct NowPlayingView: View {
     @State private var dismissDragY: CGFloat = 0
     @State private var coverDragX: CGFloat = 0
     @State private var showDeviceSheet: Bool = false
+    @State private var showAudioSheet: Bool = false
     @State private var showZoomedCover: Bool = false
     @GestureState private var coverZoomScale: CGFloat = 1.0
 
@@ -111,6 +112,11 @@ struct NowPlayingView: View {
         .sheet(isPresented: $showDeviceSheet) {
             DeviceSwitcherSheet()
                 .environmentObject(coordinator)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: $showAudioSheet) {
+            audioSettingsSheet
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }
@@ -222,6 +228,13 @@ struct NowPlayingView: View {
                     showDeviceSheet = true
                 } label: {
                     Label("Chuyển thiết bị phát", systemImage: "hifispeaker.2")
+                }
+                if !coordinator.isControllingPC {
+                    Button {
+                        showAudioSheet = true
+                    } label: {
+                        Label("Âm thanh Hi-Fi & EQ", systemImage: "slider.horizontal.3")
+                    }
                 }
             } label: {
                 Image(systemName: "ellipsis")
@@ -805,6 +818,76 @@ struct NowPlayingView: View {
                         .font(AeriFont.regular(12))
                         .foregroundStyle(.white.opacity(0.45))
                         .padding(.bottom, 16)
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+
+    @ViewBuilder
+    private var audioSettingsSheet: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    ForEach(SoundProfile.allCases) { p in
+                        let selected = (coordinator.themeManager.soundProfile == p)
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            coordinator.themeManager.soundProfile = p
+                            coordinator.audio.refreshAudioSettings()
+                        } label: {
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(p.displayName)
+                                        .font(AeriFont.semibold(14.5))
+                                        .foregroundStyle(.primary)
+                                    Text(p.subtitle)
+                                        .font(AeriFont.regular(12))
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if selected {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundStyle(.green)
+                                }
+                            }
+                        }
+                    }
+                } header: {
+                    Text("Chất âm Hi-Fi & EQ (10 băng tần)")
+                }
+
+                Section {
+                    Toggle("AutoMix chuyển bài", isOn: Binding(
+                        get: { coordinator.themeManager.autoMixEnabled },
+                        set: { coordinator.themeManager.autoMixEnabled = $0 }
+                    ))
+                    if coordinator.themeManager.autoMixEnabled {
+                        Picker("Phong cách DJ", selection: Binding(
+                            get: { coordinator.themeManager.autoMixStyle },
+                            set: { coordinator.themeManager.autoMixStyle = $0 }
+                        )) {
+                            ForEach(AutoMixStyle.allCases) { st in
+                                Text(st.displayName).tag(st)
+                            }
+                        }
+                    }
+                    Toggle("Cân bằng âm lượng thông minh", isOn: Binding(
+                        get: { coordinator.themeManager.normalizeVolume },
+                        set: {
+                            coordinator.themeManager.normalizeVolume = $0
+                            coordinator.audio.refreshAudioSettings()
+                        }
+                    ))
+                } header: {
+                    Text("Hòa âm AutoMix DJ")
+                }
+            }
+            .navigationTitle("Âm thanh & AutoMix")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Xong") { showAudioSheet = false }
                 }
             }
         }

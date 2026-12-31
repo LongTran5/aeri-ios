@@ -83,6 +83,103 @@ enum AeriTheme: String, CaseIterable, Identifiable, Codable {
     }
 }
 
+/// 10-band studio mastering EQ + dynamics profile running on Aeri's `AVAudioEngine` bus.
+enum SoundProfile: String, CaseIterable, Identifiable, Codable {
+    case studioHiFi = "studio_hifi"
+    case bassBoost = "bass_boost"
+    case vocal = "vocal"
+    case spotifyWarm = "spotify_warm"
+    case flat = "flat"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .studioHiFi: return "Aeri Hi-Fi (Khuyên dùng)"
+        case .bassBoost: return "Bass Sâu (Rap / EDM)"
+        case .vocal: return "Giọng Hát & Acoustic"
+        case .spotifyWarm: return "Spotify Warmth"
+        case .flat: return "Nguyên Bản (Flat)"
+        }
+    }
+
+    var shortName: String {
+        switch self {
+        case .studioHiFi: return "Aeri Hi-Fi"
+        case .bassBoost: return "Bass Sâu"
+        case .vocal: return "Giọng Hát"
+        case .spotifyWarm: return "Spotify Warm"
+        case .flat: return "Nguyên Bản"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .studioHiFi: return "Âm trường rộng, bass gọn chắc, treble tơi sáng chuẩn Hi-Fi"
+        case .bassBoost: return "Đẩy dải sub-bass sâu và lực hơn cho Rap Việt, Remix & EDM"
+        case .vocal: return "Làm nổi giọng ca sĩ, rõ lời, ấm áp với nhạc Ballad & Acoustic"
+        case .spotifyWarm: return "Chất âm ấm dày gần giống EQ mặc định trên Spotify"
+        case .flat: return "Giữ nguyên tín hiệu gốc từ nhà phát hành, không can thiệp EQ"
+        }
+    }
+
+    var isFlat: Bool { self == .flat }
+
+    /// 10-band gains (dB) at [32, 64, 125, 250, 500, 1k, 2k, 4k, 8k, 16k] Hz.
+    var bandGains: [Float] {
+        switch self {
+        case .studioHiFi:  return [+2.2, +1.8, +0.8, -0.8, -0.3, +0.4, +1.2, +1.8, +2.2, +2.5]
+        case .bassBoost:   return [+4.5, +4.0, +2.2, -0.6, -0.5, +0.2, +0.8, +1.5, +1.8, +2.0]
+        case .vocal:       return [-0.5,  0.0, +0.4, -0.5, +1.2, +2.4, +2.8, +2.0, +1.2, +1.0]
+        case .spotifyWarm: return [+1.8, +2.0, +1.2, +0.2, -0.4,  0.0, +0.8, +1.4, +1.6, +1.4]
+        case .flat:        return [ 0.0,  0.0,  0.0,  0.0,  0.0,  0.0,  0.0,  0.0,  0.0,  0.0]
+        }
+    }
+
+    var makeupGainDb: Float {
+        switch self {
+        case .studioHiFi: return 1.5
+        case .bassBoost: return 1.2
+        case .vocal: return 1.2
+        case .spotifyWarm: return 1.4
+        case .flat: return 0.0
+        }
+    }
+
+    var limiterThresholdDb: Float {
+        switch self {
+        case .bassBoost: return -3.0
+        case .flat: return -1.0
+        default: return -2.5
+        }
+    }
+}
+
+/// Mixing style between consecutive tracks on `StudioAudioEngine`.
+enum AutoMixStyle: String, CaseIterable, Identifiable, Codable {
+    case smartDJ = "smart_dj"
+    case smoothFade = "smooth_fade"
+    case quickCut = "quick_cut"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .smartDJ: return "DJ Bass-Swap Thông minh"
+        case .smoothFade: return "Hòa âm mượt (Classic)"
+        case .quickCut: return "Chuyển nhanh (2.5s)"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .smartDJ: return "Cắt khoảng lặng + đổi dải bass + khớp nhịp ±6% giống Apple Music / Spotify DJ"
+        case .smoothFade: return "Tự cắt khoảng lặng đầu/cuối bài và hòa âm đều tay"
+        case .quickCut: return "Nối nhanh 2.5 giây không chồng âm quá dài"
+        }
+    }
+}
+
 @MainActor
 final class ThemeManager: ObservableObject {
     static let shared = ThemeManager()
@@ -92,6 +189,8 @@ final class ThemeManager: ObservableObject {
     private static let autoMixKey = "aeri_ios_automix_enabled"
     private static let crossfadeKey = "aeri_ios_crossfade_seconds"
     private static let normalizeKey = "aeri_ios_normalize_volume"
+    private static let soundProfileKey = "aeri_ios_sound_profile_v1"
+    private static let autoMixStyleKey = "aeri_ios_automix_style_v1"
 
     @Published var theme: AeriTheme {
         didSet { UserDefaults.standard.set(theme.rawValue, forKey: Self.themeKey) }
@@ -106,7 +205,7 @@ final class ThemeManager: ObservableObject {
         didSet { UserDefaults.standard.set(lyricsBlurEnabled, forKey: Self.blurKey) }
     }
 
-    /// Spotify-style Smart AutoMix dual-deck equal-power crossfade between songs.
+    /// Spotify/Apple Music AutoMix dual-deck DJ crossfade between songs.
     @Published var autoMixEnabled: Bool {
         didSet { UserDefaults.standard.set(autoMixEnabled, forKey: Self.autoMixKey) }
     }
@@ -116,9 +215,19 @@ final class ThemeManager: ObservableObject {
         didSet { UserDefaults.standard.set(crossfadeSeconds, forKey: Self.crossfadeKey) }
     }
 
-    /// Loudness normalization (-14 LUFS target using YouTube loudnessDb metadata).
+    /// Gentle -11.5 LUFS loudness normalization using YouTube loudnessDb metadata.
     @Published var normalizeVolume: Bool {
         didSet { UserDefaults.standard.set(normalizeVolume, forKey: Self.normalizeKey) }
+    }
+
+    /// Studio 10-band EQ & Dynamics profile (default: Aeri Hi-Fi).
+    @Published var soundProfile: SoundProfile {
+        didSet { UserDefaults.standard.set(soundProfile.rawValue, forKey: Self.soundProfileKey) }
+    }
+
+    /// Transition style during AutoMix (default: Smart DJ Bass-Swap).
+    @Published var autoMixStyle: AutoMixStyle {
+        didSet { UserDefaults.standard.set(autoMixStyle.rawValue, forKey: Self.autoMixStyleKey) }
     }
 
     init() {
@@ -130,5 +239,9 @@ final class ThemeManager: ObservableObject {
         let savedFade = UserDefaults.standard.double(forKey: Self.crossfadeKey)
         self.crossfadeSeconds = savedFade > 0 ? savedFade : 5.0
         self.normalizeVolume = UserDefaults.standard.object(forKey: Self.normalizeKey) as? Bool ?? true
+        let savedProfile = UserDefaults.standard.string(forKey: Self.soundProfileKey)
+        self.soundProfile = savedProfile.flatMap(SoundProfile.init(rawValue:)) ?? .studioHiFi
+        let savedMixStyle = UserDefaults.standard.string(forKey: Self.autoMixStyleKey)
+        self.autoMixStyle = savedMixStyle.flatMap(AutoMixStyle.init(rawValue:)) ?? .smartDJ
     }
 }

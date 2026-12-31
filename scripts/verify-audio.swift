@@ -206,6 +206,65 @@ Task {
             throw NSError(domain: "Verify", code: 16, userInfo: [NSLocalizedDescriptionKey: "registerOnlineDashStream m3u8 check failed: status=\(pxHttp?.statusCode ?? -1)"])
         }
         print("PROXIED ONLINE DASH + REFUSAL HOOK REGISTERED PASSED: HTTP 200!")
+
+        // 7. Studio AudioDSP test: Dash fMP4 -> ADTS .aac conversion, TrackAudioAnalyzer & real Apple AVAudioEngine offline render!
+        guard let aacURL = DashToADTSConverter.preparePlayableAudioFile(from: tmpURL, cacheKey: "ci_test") else {
+            throw NSError(domain: "Verify", code: 17, userInfo: [NSLocalizedDescriptionKey: "DashToADTSConverter failed on ftypdash AAC-LC sample"])
+        }
+        let af = try AVAudioFile(forReading: aacURL)
+        if af.processingFormat.sampleRate != 44100 || af.length < 18000 {
+            throw NSError(domain: "Verify", code: 18, userInfo: [NSLocalizedDescriptionKey: "Unexpected ADTS AVAudioFile format: sr=\(af.processingFormat.sampleRate), len=\(af.length)"])
+        }
+        guard let cue = TrackAudioAnalyzer.analyze(fileURL: aacURL), cue.durationSec > 0.4 else {
+            throw NSError(domain: "Verify", code: 19, userInfo: [NSLocalizedDescriptionKey: "TrackAudioAnalyzer returned invalid cue"])
+        }
+
+        let engine = AVAudioEngine()
+        let playerNode = AVAudioPlayerNode()
+        let timePitch = AVAudioUnitTimePitch()
+        let deckEQ = AVAudioUnitEQ(numberOfBands: 3)
+        let masterEQ = AVAudioUnitEQ(numberOfBands: 10)
+        StudioMasteringBuilder.configureDeckFilterEQ(deckEQ)
+        StudioMasteringBuilder.configureMasterEQ(masterEQ, gains: [2.2, 1.8, 0.8, -0.8, -0.3, 0.4, 1.2, 1.8, 2.2, 2.5], bypass: false)
+        let limiter = StudioMasteringBuilder.makeDynamicsProcessor()
+
+        engine.attach(playerNode)
+        engine.attach(timePitch)
+        engine.attach(deckEQ)
+        engine.attach(masterEQ)
+        engine.attach(limiter)
+        engine.connect(playerNode, to: timePitch, format: nil)
+        engine.connect(timePitch, to: deckEQ, format: nil)
+        engine.connect(deckEQ, to: engine.mainMixerNode, format: nil)
+        engine.connect(engine.mainMixerNode, to: masterEQ, format: nil)
+        engine.connect(masterEQ, to: limiter, format: nil)
+        engine.connect(limiter, to: engine.outputNode, format: nil)
+
+        try engine.enableManualRenderingMode(.offline, format: af.processingFormat, maximumFrameCount: 4096)
+        try engine.start()
+        await playerNode.scheduleFile(af, at: nil)
+        playerNode.play()
+
+        guard let outBuf = AVAudioPCMBuffer(pcmFormat: engine.manualRenderingFormat, frameCapacity: 4096) else {
+            throw NSError(domain: "Verify", code: 20, userInfo: [NSLocalizedDescriptionKey: "Failed to allocate manual render buffer"])
+        }
+        let status = try engine.renderOffline(2048, to: outBuf)
+        if status != .success || outBuf.frameLength == 0 {
+            throw NSError(domain: "Verify", code: 21, userInfo: [NSLocalizedDescriptionKey: "AVAudioEngine offline render failed: status=\(status.rawValue)"])
+        }
+        var sumSq: Double = 0
+        if let ch = outBuf.floatChannelData?[0] {
+            for i in 0..<Int(outBuf.frameLength) {
+                let s = Double(ch[i])
+                sumSq += s * s
+            }
+        }
+        let rms = sqrt(sumSq / Double(max(1, outBuf.frameLength)))
+        engine.stop()
+        if rms <= 0.001 {
+            throw NSError(domain: "Verify", code: 22, userInfo: [NSLocalizedDescriptionKey: "AVAudioEngine Studio EQ output was silent! rms=\(rms)"])
+        }
+        print("STUDIO AVAUDIOENGINE + 10-BAND EQ + DYNAMICS LIMITER + ADTS PASSED: dur=\(String(format: "%.3fs", cue.durationSec)), rms=\(String(format: "%.4f", rms))!")
     } catch {
         state.failure = error.localizedDescription
     }

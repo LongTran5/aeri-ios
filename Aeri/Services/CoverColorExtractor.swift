@@ -66,6 +66,39 @@ final class CoverColorExtractor: ObservableObject {
         }
     }
 
+    /// Pre-computes Kawarp ambient palettes for upcoming/adjacent tracks so backgrounds transition in 0ms on skip.
+    func prefetch(tracks: [Track]) {
+        for track in tracks.prefix(3) {
+            let trackId = track.id
+            if cache[trackId] != nil { continue }
+            let localURL = DownloadManager.shared.localArtworkURL(for: trackId)
+            let candidates = track.artworkCandidates
+
+            Task(priority: .utility) { [weak self] in
+                var uiImage: UIImage?
+                if let localURL, let d = try? Data(contentsOf: localURL), let img = UIImage(data: d) {
+                    uiImage = img
+                } else if !candidates.isEmpty {
+                    uiImage = await ArtworkImageCache.shared.load(urls: candidates)
+                }
+                guard let cg = uiImage?.cgImage,
+                      let palette = await Task.detached(priority: .utility, operation: {
+                          Self.analyze(cgImage: cg)
+                      }).value else { return }
+
+                guard let self else { return }
+                self.cache[trackId] = palette
+                if self.cache.count > 48 {
+                    self.cache.removeAll()
+                    self.cache[trackId] = palette
+                }
+                if self.activeTrackId == trackId {
+                    self.currentPalette = palette
+                }
+            }
+        }
+    }
+
     private nonisolated static func analyze(cgImage cg: CGImage) -> CoverPalette? {
         let side = 24
         var pixels = [UInt8](repeating: 0, count: side * side * 4)

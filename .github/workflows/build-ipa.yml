@@ -75,10 +75,10 @@ jobs:
             exit 1
           }
 
-          echo "=== Running REAL Apple AVFoundation HLS v7 fMP4 Audio Tests ==="
+          echo "=== Running REAL Apple AVFoundation HLS v7 fMP4 & Studio AVAudioEngine Tests ==="
           mkdir -p /tmp/audio_test
           cp scripts/verify-audio.swift /tmp/audio_test/main.swift
-          swiftc -O Aeri/Services/LocalHLSServer.swift /tmp/audio_test/main.swift -o /tmp/verify-audio 2>&1 | tee swiftc_audio.log || {
+          swiftc -O Aeri/Services/LocalHLSServer.swift Aeri/Services/AudioDSP.swift /tmp/audio_test/main.swift -o /tmp/verify-audio 2>&1 | tee swiftc_audio.log || {
             cat swiftc_audio.log | head -n 30 | while IFS= read -r line; do echo "::error::$line"; done
             exit 1
           }
@@ -150,7 +150,7 @@ jobs:
           else
             gh release create "$TAG" "$IPA" \
               --title "Aeri iOS ${TAG}" \
-              --notes "Aeri iOS ${TAG}: Nâng cấp ảnh bìa HD 1200x1200 sắc nét (hết bể pixel trên yt3/lh3/ytimg + chạm vào ảnh bìa để phóng to toàn màn hình), sửa lời bài hát tự động cuộn mượt theo nhạc (kèm nút Theo nhạc khi lướt xem trước), và bổ sung tìm kiếm đa nguồn YouTube Music + SoundCloud (phát trực tiếp) + Spotify (dán link Spotify / tìm kho nhạc Studio)."
+              --notes "Aeri iOS ${TAG}: Tải sẵn ảnh bìa HD & bộ đệm trước bài kế tiếp (skip chuyển ảnh 0ms), nâng cấp chất âm Hi-Fi với AVAudioEngine 10-band EQ + Dynamics Limiter (5 cấu hình âm thanh), nâng cấp Smart DJ AutoMix cắt khoảng lặng + đổi dải bass + khớp nhịp ±6%, và tìm kiếm hợp nhất cả 3 nguồn YouTube + SoundCloud + Spotify trong một trang."
           fi
 
           python3 scripts/update-feed.py "$VER" "$DATE" "$DL_URL" "$SIZE" "$ICON_URL"
