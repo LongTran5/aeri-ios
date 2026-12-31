@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// Offline-first artwork loader: reads local cached image if downloaded, else streams via AsyncImage.
 struct ArtworkView: View {

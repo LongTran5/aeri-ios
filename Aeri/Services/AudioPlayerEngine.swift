@@ -53,7 +53,7 @@ final class AudioPlayerEngine: ObservableObject {
 
     private func configureAudioSession() {
         let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .default, options: [.allowAirPlay, .allowBluetoothA2DP])
+        try? session.setCategory(.playback, mode: .default)
         try? session.setActive(true)
 
         observers.interruptionObserver = NotificationCenter.default.addObserver(

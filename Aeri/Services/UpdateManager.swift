@@ -150,7 +150,7 @@ final class UpdateManager: ObservableObject {
         availableUpdate = nil
     }
 
-    static func isVersion(_ a: String, newerThan b: String) -> Bool {
+    nonisolated static func isVersion(_ a: String, newerThan b: String) -> Bool {
         let pa = a.split(separator: "-").first.map(String.init) ?? a
         let pb = b.split(separator: "-").first.map(String.init) ?? b
         let va = pa.split(separator: ".").map { Int($0) ?? 0 }

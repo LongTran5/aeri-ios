@@ -34,7 +34,7 @@ enum AeriLinkError: LocalizedError {
 }
 
 /// Low-level buffered TCP stream wrapper over Network.framework `NWConnection`.
-private final class TCPStream {
+private final class TCPStream: @unchecked Sendable {
     let connection: NWConnection
     private let queue: DispatchQueue
     private var buffer = Data()

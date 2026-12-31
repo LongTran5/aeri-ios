@@ -24,8 +24,8 @@ targets:
     deploymentTarget: "17.0"
     sources:
       - path: Aeri
-    info:
-      path: Aeri/Info.plist
+        excludes:
+          - Info.plist
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.aerimusic.ios

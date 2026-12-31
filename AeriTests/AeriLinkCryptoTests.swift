@@ -6,17 +6,6 @@ final class AeriLinkCryptoTests: XCTestCase {
         data.map { String(format: "%02x", $0) }.joined()
     }
 
-    private func fromHex(_ s: String) -> Data {
-        var bytes: [UInt8] = []
-        var i = s.startIndex
-        while i < s.endIndex {
-            let next = s.index(i, offsetBy: 2)
-            bytes.append(UInt8(s[i..<next], radix: 16)!)
-            i = next
-        }
-        return Data(bytes)
-    }
-
     /// Cross-language deterministic vector verified against Aeri Desktop (Rust) & Aeri Link reference.
     func testSrp6aAndSessionKeysMatchDesktopVectors() {
         let salt = Data(repeating: 0x11, count: 16)

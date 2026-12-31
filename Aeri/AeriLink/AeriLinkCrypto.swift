@@ -106,7 +106,7 @@ enum AeriLinkCrypto {
 }
 
 /// Phone half of SRP-6a pairing (server role).
-final class AeriPairServer {
+final class AeriPairServer: @unchecked Sendable {
     let salt: Data
     let publicBytes: Data
     private let b: BigUInt
@@ -150,7 +150,7 @@ final class AeriPairServer {
 }
 
 /// Ephemeral 3072-bit Diffie-Hellman exchange per session.
-final class AeriOneTimeDH {
+final class AeriOneTimeDH: @unchecked Sendable {
     private var r: BigUInt?
     let publicBytes: Data
 
