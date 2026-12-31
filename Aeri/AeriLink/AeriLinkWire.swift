@@ -26,7 +26,11 @@ enum AeriLinkWire {
         guard Track.isValidVideoId(track.id) else { return nil }
         let artists: [[String: Any]] = track.artists.map { a in
             var d: [String: Any] = ["name": a.name]
-            d["id"] = a.id ?? NSNull()
+            if let aid = a.id {
+                d["id"] = aid
+            } else {
+                d["id"] = NSNull()
+            }
             return d
         }
         let thumbs: [[String: Any]] = track.thumbs
@@ -42,7 +46,13 @@ enum AeriLinkWire {
             "plays": NSNull(),
         ]
         if let album = track.album {
-            obj["album"] = ["name": album.name, "id": album.id ?? NSNull()]
+            var albumObj: [String: Any] = ["name": album.name]
+            if let aid = album.id {
+                albumObj["id"] = aid
+            } else {
+                albumObj["id"] = NSNull()
+            }
+            obj["album"] = albumObj
         } else {
             obj["album"] = NSNull()
         }
