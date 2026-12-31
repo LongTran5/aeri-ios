@@ -17,8 +17,6 @@ struct LocalDashLayout: Sendable {
 }
 
 /// ISO/IEC 14496-12 `sidx` binary parser & RFC 8216 Apple HLS v7 fMP4 playlist builder.
-/// Allows iOS 17/18/26 `AVPlayer` (CoreMedia) to natively hardware-decode YouTube `itag 140` (`ftypdash`)
-/// both online (direct HTTPS byte-range streaming) and offline (local `FileHandle` byte-range serving).
 enum DashSidxParser {
     private static let posixLocale = Locale(identifier: "en_US_POSIX")
 
@@ -42,9 +40,6 @@ enum DashSidxParser {
     }
 
     /// Parses an ISO BMFF `sidx` box into sequential byte-range segments.
-    /// - Parameters:
-    ///   - data: Raw bytes of the `sidx` box (starting at box size + `"sidx"`).
-    ///   - sidxEndOffset: Inclusive byte offset of the last byte of the `sidx` box in the media file.
     static func parseSidx(data: Data, sidxEndOffset: Int64) -> [DashSegment] {
         guard data.count >= 32 else { return [] }
         let boxSize32 = readUInt32BE(data, at: 0)
@@ -95,9 +90,7 @@ enum DashSidxParser {
         return segments
     }
 
-    /// Inspects the top-level ISO BMFF boxes of a local `.m4a` file.
-    /// Returns a `LocalDashLayout` if the file is a fragmented DASH file (`sidx` present),
-    /// or `nil` if it is a standard progressive `.m4a` that `AVPlayer` can open directly.
+    /// Inspects top-level ISO BMFF boxes of a local `.m4a` file.
     static func parseLocalFile(at url: URL) -> LocalDashLayout? {
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
               let fileSizeNum = attrs[.size] as? NSNumber else {
@@ -148,7 +141,6 @@ enum DashSidxParser {
                         fileSize: fileSize
                     )
                 } else if boxType == "moof" {
-                    // Reached media fragments without seeing `sidx`
                     return nil
                 } else {
                     if boxType == "moov" { seenMoov = true }
@@ -163,7 +155,7 @@ enum DashSidxParser {
         return nil
     }
 
-    /// Generates an RFC 8216 HLS v7 VOD Media Playlist wrapping an fMP4 init segment + `sidx` byte ranges.
+    /// Generates an RFC 8216 HLS v7 VOD Media Playlist referencing one shared byte-range URI (for local files / direct URLs).
     static func buildHLSPlaylist(
         mediaURI: String,
         initOffset: Int64,
@@ -197,6 +189,35 @@ enum DashSidxParser {
         lines.append("#EXT-X-ENDLIST")
         return lines.joined(separator: "\n") + "\n"
     }
+
+    /// Generates an RFC 8216 HLS v7 VOD Media Playlist with dedicated per-segment loopback URLs
+    /// backed by unthrottled `&range=` fetching, lookahead RAM prefetching, retries, and URL refresh.
+    static func buildProxiedHLSPlaylist(
+        port: UInt16,
+        token: String,
+        segments: [DashSegment]
+    ) -> String {
+        let maxDur = segments.map(\.duration).max() ?? 10.0
+        let targetDuration = max(1, Int(ceil(maxDur)))
+
+        var lines: [String] = []
+        lines.reserveCapacity(segments.count * 2 + 10)
+        lines.append("#EXTM3U")
+        lines.append("#EXT-X-VERSION:7")
+        lines.append("#EXT-X-TARGETDURATION:\(targetDuration)")
+        lines.append("#EXT-X-MEDIA-SEQUENCE:0")
+        lines.append("#EXT-X-PLAYLIST-TYPE:VOD")
+        lines.append("#EXT-X-INDEPENDENT-SEGMENTS")
+        lines.append("#EXT-X-MAP:URI=\"http://127.0.0.1:\(port)/init/\(token).mp4\"")
+
+        for (idx, seg) in segments.enumerated() {
+            let durStr = String(format: "%.6f", locale: posixLocale, seg.duration)
+            lines.append("#EXTINF:\(durStr),")
+            lines.append("http://127.0.0.1:\(port)/seg/\(token)/\(idx).m4s")
+        }
+        lines.append("#EXT-X-ENDLIST")
+        return lines.joined(separator: "\n") + "\n"
+    }
 }
 
 enum LocalHLSServerError: LocalizedError {
@@ -211,9 +232,190 @@ enum LocalHLSServerError: LocalizedError {
     }
 }
 
-/// Lightweight in-process loopback HTTP/1.1 server (`127.0.0.1` ephemeral port) using Apple `Network.framework`.
-/// Serves RFC 8216 HLS v7 `.m3u8` manifests (for online YouTube `itag 140` & offline downloaded `.m4a`)
-/// plus standard `206 Partial Content` byte-range reads for offline `.m4a` files in Airplane Mode.
+/// Callback that resolves a fresh YouTube `itag 140` URL if Google drops or 403s the active stream mid-song.
+typealias StreamURLRefresher = @Sendable () async throws -> (url: URL, userAgent: String)
+
+/// Per-track unthrottled `&range=` segment fetcher with 2-segment lookahead prefetch,
+/// request deduplication, 4x retry backoff, and live URL refresh (modeled after Aeri Desktop `stream.rs`).
+private actor OnlineDashProxySession {
+    private var mediaURL: URL
+    private var userAgent: String
+    private let initOffset: Int64
+    private let initLength: Int64
+    private let segments: [DashSegment]
+    private let urlRefresher: StreamURLRefresher?
+
+    private var initCache: Data?
+    private var segCache: [Int: Data] = [:]
+    private var segCacheOrder: [Int] = []
+    private var inFlight: [Int: Task<Data, Error>] = [:]
+    private var initTask: Task<Data, Error>?
+    private var refreshCount: Int = 0
+
+    private let maxCachedSegments = 6
+    private let urlSession: URLSession
+
+    init(
+        mediaURL: URL,
+        userAgent: String,
+        initOffset: Int64,
+        initLength: Int64,
+        segments: [DashSegment],
+        urlRefresher: StreamURLRefresher?
+    ) {
+        self.mediaURL = mediaURL
+        self.userAgent = userAgent
+        self.initOffset = initOffset
+        self.initLength = initLength
+        self.segments = segments
+        self.urlRefresher = urlRefresher
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 14
+        cfg.timeoutIntervalForResource = 45
+        cfg.httpMaximumConnectionsPerHost = 4
+        cfg.waitsForConnectivity = true
+        self.urlSession = URLSession(configuration: cfg)
+    }
+
+    func fetchInit() async throws -> Data {
+        if let cached = initCache { return cached }
+        if let existing = initTask { return try await existing.value }
+
+        let task = Task<Data, Error> {
+            let end = self.initOffset + self.initLength - 1
+            return try await self.downloadRangeWithRetry(start: self.initOffset, end: end)
+        }
+        initTask = task
+        do {
+            let data = try await task.value
+            initCache = data
+            initTask = nil
+            // Proactively warm segments 0 & 1 right as init is loaded!
+            triggerPrefetch(after: -1)
+            return data
+        } catch {
+            initTask = nil
+            throw error
+        }
+    }
+
+    func fetchSegment(index: Int) async throws -> Data {
+        guard index >= 0, index < segments.count else {
+            throw URLError(.fileDoesNotExist)
+        }
+        // Trigger 2-segment lookahead (~20 seconds ahead) so playback NEVER pauses mid-song!
+        triggerPrefetch(after: index)
+
+        if let cached = segCache[index] {
+            return cached
+        }
+        return try await loadSegment(index: index)
+    }
+
+    private func triggerPrefetch(after index: Int) {
+        for nextIdx in (index + 1)...(index + 2) {
+            guard nextIdx >= 0, nextIdx < segments.count else { continue }
+            if segCache[nextIdx] == nil && inFlight[nextIdx] == nil {
+                Task { [weak self] in
+                    _ = try? await self?.loadSegment(index: nextIdx)
+                }
+            }
+        }
+    }
+
+    private func loadSegment(index: Int) async throws -> Data {
+        if let cached = segCache[index] { return cached }
+        if let existing = inFlight[index] { return try await existing.value }
+
+        let seg = segments[index]
+        let task = Task<Data, Error> {
+            let end = seg.offset + seg.length - 1
+            return try await self.downloadRangeWithRetry(start: seg.offset, end: end)
+        }
+        inFlight[index] = task
+        do {
+            let data = try await task.value
+            inFlight.removeValue(forKey: index)
+            storeSegment(index: index, data: data)
+            return data
+        } catch {
+            inFlight.removeValue(forKey: index)
+            throw error
+        }
+    }
+
+    private func storeSegment(index: Int, data: Data) {
+        segCache[index] = data
+        segCacheOrder.removeAll { $0 == index }
+        segCacheOrder.append(index)
+        while segCacheOrder.count > maxCachedSegments {
+            let evicted = segCacheOrder.removeFirst()
+            segCache.removeValue(forKey: evicted)
+        }
+    }
+
+    /// Uses YouTube's unthrottled `&range=start-end` query param (like Aeri Desktop `stream.rs`)
+    /// with automatic retry backoff and live URL refresh on HTTP 403/410.
+    private func downloadRangeWithRetry(start: Int64, end: Int64) async throws -> Data {
+        var lastError: Error = URLError(.cannotLoadFromNetwork)
+        let delaysNs: [UInt64] = [200_000_000, 500_000_000, 1_000_000_000, 1_500_000_000]
+
+        for attempt in 0..<4 {
+            let currentURL = mediaURL
+            let currentUA = userAgent
+            let rangedURL = Self.withRangeQuery(url: currentURL, start: start, end: end)
+
+            var req = URLRequest(url: rangedURL)
+            req.setValue(currentUA, forHTTPHeaderField: "User-Agent")
+            // If URL is non-googlevideo fallback, also include standard Range header
+            if rangedURL == currentURL {
+                req.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
+            }
+
+            do {
+                let (data, resp) = try await urlSession.data(for: req)
+                if let http = resp as? HTTPURLResponse {
+                    if (200...299).contains(http.statusCode) && !data.isEmpty {
+                        return data
+                    }
+                    if (http.statusCode == 403 || http.statusCode == 410) && refreshCount < 2, let refresher = urlRefresher {
+                        refreshCount += 1
+                        if let fresh = try? await refresher() {
+                            mediaURL = fresh.url
+                            userAgent = fresh.userAgent
+                            continue
+                        }
+                    }
+                    lastError = URLError(.badServerResponse)
+                } else if !data.isEmpty {
+                    return data
+                }
+            } catch {
+                lastError = error
+            }
+
+            if attempt < delaysNs.count - 1 {
+                try? await Task.sleep(nanoseconds: delaysNs[attempt])
+            }
+        }
+        throw lastError
+    }
+
+    private static func withRangeQuery(url: URL, start: Int64, end: Int64) -> URL {
+        guard let host = url.host?.lowercased(), host.contains("googlevideo.com") else {
+            return url
+        }
+        let raw = url.absoluteString
+        let sep = raw.contains("?") ? "&" : "?"
+        return URL(string: "\(raw)\(sep)range=\(start)-\(end)") ?? url
+    }
+}
+
+/// Bulletproof in-process loopback HTTP/1.1 server (`127.0.0.1` ephemeral port) using Apple `Network.framework`.
+/// - Graceful TCP shutdown (never sends abrupt TCP RST before CoreMedia finishes reading!)
+/// - Online YouTube streams proxied via unthrottled `&range=` with 2-segment RAM prefetcher & live URL refresh
+/// - Offline `.m4a` files served via local `FileHandle` 206 Partial Content (100% Airplane Mode)
 final class LocalHLSServer: @unchecked Sendable {
     static let shared = LocalHLSServer()
 
@@ -224,19 +426,60 @@ final class LocalHLSServer: @unchecked Sendable {
 
     private var playlists: [String: Data] = [:]
     private var localFiles: [String: URL] = [:]
+    private var onlineSessions: [String: OnlineDashProxySession] = [:]
     private var tokenOrder: [String] = []
-    private let maxCachedTokens = 24
+    private let maxCachedTokens = 16
 
     private init() {}
 
-    /// Registers an online `.m3u8` playlist and returns its local `http://127.0.0.1:<port>/hls/<token>.m3u8` URL.
+    /// Proactively ensures the loopback listener is alive (call when app returns to foreground).
+    func warmUp() {
+        Task { _ = try? await ensureStarted() }
+    }
+
+    /// Registers an online YouTube `itag 140` stream through the unthrottled `&range=` prefetcher proxy.
+    func registerOnlineDashStream(
+        mediaURL: URL,
+        userAgent: String,
+        initOffset: Int64,
+        initLength: Int64,
+        segments: [DashSegment],
+        urlRefresher: StreamURLRefresher? = nil
+    ) async throws -> URL {
+        let port = try await ensureStarted()
+        let token = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        let m3u8 = DashSidxParser.buildProxiedHLSPlaylist(port: port, token: token, segments: segments)
+        let data = Data(m3u8.utf8)
+        let session = OnlineDashProxySession(
+            mediaURL: mediaURL,
+            userAgent: userAgent,
+            initOffset: initOffset,
+            initLength: initLength,
+            segments: segments,
+            urlRefresher: urlRefresher
+        )
+
+        queue.sync {
+            store(token: token, playlist: data, fileURL: nil, onlineSession: session)
+        }
+
+        // Kick off init + seg 0 + seg 1 pre-warming immediately while AVPlayer parses the .m3u8!
+        Task { _ = try? await session.fetchInit() }
+
+        guard let url = URL(string: "http://127.0.0.1:\(port)/hls/\(token).m3u8") else {
+            throw LocalHLSServerError.invalidURL
+        }
+        return url
+    }
+
+    /// Registers a direct `.m3u8` playlist (used for tests / non-proxied manifests).
     func registerOnlinePlaylist(m3u8: String) async throws -> URL {
         let port = try await ensureStarted()
         let token = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         let data = Data(m3u8.utf8)
 
         queue.sync {
-            store(token: token, playlist: data, fileURL: nil)
+            store(token: token, playlist: data, fileURL: nil, onlineSession: nil)
         }
 
         guard let url = URL(string: "http://127.0.0.1:\(port)/hls/\(token).m3u8") else {
@@ -245,7 +488,7 @@ final class LocalHLSServer: @unchecked Sendable {
         return url
     }
 
-    /// Registers an offline `ftypdash` `.m4a` file and returns a local HLS v7 `.m3u8` URL pointing to loopback byte-ranges.
+    /// Registers an offline `ftypdash` `.m4a` file and returns a local HLS v7 `.m3u8` URL.
     func registerLocalDashFile(fileURL: URL, layout: LocalDashLayout) async throws -> URL {
         let port = try await ensureStarted()
         let token = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
@@ -259,7 +502,7 @@ final class LocalHLSServer: @unchecked Sendable {
         let data = Data(m3u8.utf8)
 
         queue.sync {
-            store(token: token, playlist: data, fileURL: fileURL)
+            store(token: token, playlist: data, fileURL: fileURL, onlineSession: nil)
         }
 
         guard let url = URL(string: "http://127.0.0.1:\(port)/hls/\(token).m3u8") else {
@@ -268,7 +511,6 @@ final class LocalHLSServer: @unchecked Sendable {
         return url
     }
 
-    /// Shuts down the loopback listener (primarily for tests/cleanup).
     func stop() {
         queue.sync {
             listener?.cancel()
@@ -280,14 +522,16 @@ final class LocalHLSServer: @unchecked Sendable {
 
     // MARK: - Cache Management
 
-    private func store(token: String, playlist: Data, fileURL: URL?) {
+    private func store(token: String, playlist: Data, fileURL: URL?, onlineSession: OnlineDashProxySession?) {
         playlists[token] = playlist
         if let fileURL { localFiles[token] = fileURL }
+        if let onlineSession { onlineSessions[token] = onlineSession }
         tokenOrder.append(token)
         while tokenOrder.count > maxCachedTokens {
             let evicted = tokenOrder.removeFirst()
             playlists.removeValue(forKey: evicted)
             localFiles.removeValue(forKey: evicted)
+            onlineSessions.removeValue(forKey: evicted)
         }
     }
 
@@ -340,6 +584,7 @@ final class LocalHLSServer: @unchecked Sendable {
                     case .failed(let err):
                         self.isListenerReady = false
                         self.listeningPort = 0
+                        self.listener = nil
                         gate.resume(throwing: LocalHLSServerError.failedToBind(err.localizedDescription))
                     case .cancelled:
                         self.isListenerReady = false
@@ -360,7 +605,7 @@ final class LocalHLSServer: @unchecked Sendable {
         }
     }
 
-    // MARK: - HTTP/1.1 Connection Handling
+    // MARK: - HTTP/1.1 Connection Handling (Graceful Shutdown, Zero RST!)
 
     private func handleConnection(_ conn: NWConnection) {
         conn.start(queue: queue)
@@ -377,7 +622,7 @@ final class LocalHLSServer: @unchecked Sendable {
             if let chunk, !chunk.isEmpty {
                 acc.append(chunk)
             }
-            let delimiter = Data([13, 10, 13, 10]) // \r\n\r\n
+            let delimiter = Data([13, 10, 13, 10])
             if let range = acc.range(of: delimiter) {
                 let headerData = acc.subdata(in: 0..<range.lowerBound)
                 self.dispatchHTTPRequest(headerData: headerData, conn: conn)
@@ -392,15 +637,12 @@ final class LocalHLSServer: @unchecked Sendable {
     }
 
     private func dispatchHTTPRequest(headerData: Data, conn: NWConnection) {
-        guard let headerText = String(data: headerData, encoding: .utf8) else {
+        guard let headerText = String(data: headerData, encoding: .utf8),
+              let requestLine = headerText.components(separatedBy: "\r\n").first else {
             sendSimple(conn: conn, status: "400 Bad Request", contentType: "text/plain", body: Data())
             return
         }
         let lines = headerText.components(separatedBy: "\r\n")
-        guard let requestLine = lines.first else {
-            sendSimple(conn: conn, status: "400 Bad Request", contentType: "text/plain", body: Data())
-            return
-        }
         let parts = requestLine.split(separator: " ")
         guard parts.count >= 2 else {
             sendSimple(conn: conn, status: "400 Bad Request", contentType: "text/plain", body: Data())
@@ -418,7 +660,6 @@ final class LocalHLSServer: @unchecked Sendable {
                 headers[k] = v
             }
         }
-
         let isHead = (method == "HEAD")
 
         // Route 1: /hls/<token>.m3u8
@@ -428,22 +669,66 @@ final class LocalHLSServer: @unchecked Sendable {
                 sendSimple(conn: conn, status: "404 Not Found", contentType: "text/plain", body: Data())
                 return
             }
-            let head = [
-                "HTTP/1.1 200 OK",
-                "Content-Type: application/vnd.apple.mpegurl; charset=utf-8",
-                "Content-Length: \(m3u8Data.count)",
-                "Cache-Control: no-cache",
-                "Connection: close",
-                "",
-                ""
-            ].joined(separator: "\r\n")
-            var out = Data(head.utf8)
-            if !isHead { out.append(m3u8Data) }
-            sendFinal(conn: conn, data: out)
+            sendBinaryResponse(
+                conn: conn,
+                contentType: "application/vnd.apple.mpegurl; charset=utf-8",
+                body: m3u8Data,
+                rangeHeader: nil,
+                isHead: isHead
+            )
             return
         }
 
-        // Route 2: /file/<token>.m4a (Offline local byte-range streaming)
+        // Route 2: /init/<token>.mp4 (Online proxied init segment)
+        if path.hasPrefix("/init/") && path.hasSuffix(".mp4") {
+            let token = String(path.dropFirst("/init/".count).dropLast(".mp4".count))
+            guard let session = onlineSessions[token] else {
+                sendSimple(conn: conn, status: "404 Not Found", contentType: "text/plain", body: Data())
+                return
+            }
+            let rangeHdr = headers["range"]
+            Task { [weak self] in
+                do {
+                    let data = try await session.fetchInit()
+                    self?.queue.async {
+                        self?.sendBinaryResponse(conn: conn, contentType: "audio/mp4", body: data, rangeHeader: rangeHdr, isHead: isHead)
+                    }
+                } catch {
+                    self?.queue.async {
+                        self?.sendSimple(conn: conn, status: "502 Bad Gateway", contentType: "text/plain", body: Data())
+                    }
+                }
+            }
+            return
+        }
+
+        // Route 3: /seg/<token>/<idx>.m4s (Online proxied unthrottled + prefetched media segment)
+        if path.hasPrefix("/seg/") && path.hasSuffix(".m4s") {
+            let stripped = String(path.dropFirst("/seg/".count).dropLast(".m4s".count))
+            let comps = stripped.split(separator: "/")
+            guard comps.count == 2,
+                  let idx = Int(comps[1]),
+                  let session = onlineSessions[String(comps[0])] else {
+                sendSimple(conn: conn, status: "404 Not Found", contentType: "text/plain", body: Data())
+                return
+            }
+            let rangeHdr = headers["range"]
+            Task { [weak self] in
+                do {
+                    let data = try await session.fetchSegment(index: idx)
+                    self?.queue.async {
+                        self?.sendBinaryResponse(conn: conn, contentType: "audio/mp4", body: data, rangeHeader: rangeHdr, isHead: isHead)
+                    }
+                } catch {
+                    self?.queue.async {
+                        self?.sendSimple(conn: conn, status: "502 Bad Gateway", contentType: "text/plain", body: Data())
+                    }
+                }
+            }
+            return
+        }
+
+        // Route 4: /file/<token>.m4a (Offline local byte-range streaming)
         if path.hasPrefix("/file/") && path.hasSuffix(".m4a") {
             let token = String(path.dropFirst("/file/".count).dropLast(".m4a".count))
             guard let fileURL = localFiles[token] else {
@@ -455,6 +740,61 @@ final class LocalHLSServer: @unchecked Sendable {
         }
 
         sendSimple(conn: conn, status: "404 Not Found", contentType: "text/plain", body: Data())
+    }
+
+    private func sendBinaryResponse(
+        conn: NWConnection,
+        contentType: String,
+        body: Data,
+        rangeHeader: String?,
+        isHead: Bool
+    ) {
+        let total = Int64(body.count)
+        if let parsed = parseByteRange(rangeHeader: rangeHeader, totalSize: total) {
+            guard parsed.valid else {
+                let head = [
+                    "HTTP/1.1 416 Range Not Satisfiable",
+                    "Content-Range: bytes */\(total)",
+                    "Content-Length: 0",
+                    "Connection: close",
+                    "",
+                    ""
+                ].joined(separator: "\r\n")
+                sendFinalGraceful(conn: conn, data: Data(head.utf8))
+                return
+            }
+            let len = parsed.end - parsed.start + 1
+            let head = [
+                "HTTP/1.1 206 Partial Content",
+                "Content-Type: \(contentType)",
+                "Accept-Ranges: bytes",
+                "Content-Range: bytes \(parsed.start)-\(parsed.end)/\(total)",
+                "Content-Length: \(len)",
+                "Connection: close",
+                "",
+                ""
+            ].joined(separator: "\r\n")
+            var out = Data(head.utf8)
+            if !isHead {
+                out.append(body.subdata(in: Int(parsed.start)..<Int(parsed.end + 1)))
+            }
+            sendFinalGraceful(conn: conn, data: out)
+            return
+        }
+
+        let head = [
+            "HTTP/1.1 200 OK",
+            "Content-Type: \(contentType)",
+            "Accept-Ranges: bytes",
+            "Content-Length: \(total)",
+            "Cache-Control: no-cache",
+            "Connection: close",
+            "",
+            ""
+        ].joined(separator: "\r\n")
+        var out = Data(head.utf8)
+        if !isHead { out.append(body) }
+        sendFinalGraceful(conn: conn, data: out)
     }
 
     private func serveLocalFile(fileURL: URL, rangeHeader: String?, isHead: Bool, conn: NWConnection) {
@@ -473,27 +813,8 @@ final class LocalHLSServer: @unchecked Sendable {
         var end: Int64 = fileSize - 1
         var isPartial = false
 
-        if let rangeHeader, rangeHeader.lowercased().hasPrefix("bytes=") {
-            let spec = String(rangeHeader.dropFirst("bytes=".count)).split(separator: ",").first.map(String.init) ?? ""
-            let bounds = spec.split(separator: "-", omittingEmptySubsequences: false).map(String.init)
-            if bounds.count == 2 {
-                if bounds[0].isEmpty, let suffix = Int64(bounds[1]), suffix > 0 {
-                    start = max(0, fileSize - suffix)
-                    end = fileSize - 1
-                    isPartial = true
-                } else if let s = Int64(bounds[0]) {
-                    start = s
-                    if bounds[1].isEmpty {
-                        end = fileSize - 1
-                    } else if let e = Int64(bounds[1]) {
-                        end = min(fileSize - 1, e)
-                    } else {
-                        end = fileSize - 1
-                    }
-                    isPartial = true
-                }
-            }
-            if isPartial && (start < 0 || start >= fileSize || start > end) {
+        if let parsed = parseByteRange(rangeHeader: rangeHeader, totalSize: fileSize) {
+            if !parsed.valid {
                 let head = [
                     "HTTP/1.1 416 Range Not Satisfiable",
                     "Content-Range: bytes */\(fileSize)",
@@ -502,9 +823,12 @@ final class LocalHLSServer: @unchecked Sendable {
                     "",
                     ""
                 ].joined(separator: "\r\n")
-                sendFinal(conn: conn, data: Data(head.utf8))
+                sendFinalGraceful(conn: conn, data: Data(head.utf8))
                 return
             }
+            start = parsed.start
+            end = parsed.end
+            isPartial = true
         }
 
         let length = end - start + 1
@@ -523,7 +847,7 @@ final class LocalHLSServer: @unchecked Sendable {
         let headData = Data(headerLines.joined(separator: "\r\n").utf8)
 
         if isHead {
-            sendFinal(conn: conn, data: headData)
+            sendFinalGraceful(conn: conn, data: headData)
             return
         }
 
@@ -540,7 +864,6 @@ final class LocalHLSServer: @unchecked Sendable {
             return
         }
 
-        // Send headers first, then stream file body in 256 KB chunks so memory usage stays minimal
         conn.send(content: headData, completion: .contentProcessed { [weak self] err in
             guard let self, err == nil else {
                 try? fh.close()
@@ -554,15 +877,13 @@ final class LocalHLSServer: @unchecked Sendable {
     private func streamFileChunk(fh: FileHandle, remaining: Int64, conn: NWConnection) {
         if remaining <= 0 {
             try? fh.close()
-            conn.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
-                conn.cancel()
-            })
+            finishGracefully(conn: conn)
             return
         }
         let toRead = Int(min(remaining, 262_144))
         guard let data = try? fh.read(upToCount: toRead), !data.isEmpty else {
             try? fh.close()
-            conn.cancel()
+            finishGracefully(conn: conn)
             return
         }
         let nextRemaining = remaining - Int64(data.count)
@@ -572,14 +893,47 @@ final class LocalHLSServer: @unchecked Sendable {
             contentContext: isLast ? .finalMessage : .defaultMessage,
             isComplete: isLast,
             completion: .contentProcessed { [weak self] err in
-                if err != nil || isLast {
+                if err != nil {
                     try? fh.close()
                     conn.cancel()
+                    return
+                }
+                if isLast {
+                    try? fh.close()
+                    self?.drainAndClose(conn: conn)
                     return
                 }
                 self?.streamFileChunk(fh: fh, remaining: nextRemaining, conn: conn)
             }
         )
+    }
+
+    private func parseByteRange(rangeHeader: String?, totalSize: Int64) -> (valid: Bool, start: Int64, end: Int64)? {
+        guard let rangeHeader, rangeHeader.lowercased().hasPrefix("bytes=") else { return nil }
+        let spec = String(rangeHeader.dropFirst("bytes=".count)).split(separator: ",").first.map(String.init) ?? ""
+        let bounds = spec.split(separator: "-", omittingEmptySubsequences: false).map(String.init)
+        guard bounds.count == 2 else { return nil }
+
+        var start: Int64 = 0
+        var end: Int64 = totalSize - 1
+        if bounds[0].isEmpty, let suffix = Int64(bounds[1]), suffix > 0 {
+            start = max(0, totalSize - suffix)
+            end = totalSize - 1
+        } else if let s = Int64(bounds[0]) {
+            start = s
+            if bounds[1].isEmpty {
+                end = totalSize - 1
+            } else if let e = Int64(bounds[1]) {
+                end = min(totalSize - 1, e)
+            } else {
+                end = totalSize - 1
+            }
+        } else {
+            return nil
+        }
+
+        let valid = (start >= 0 && start < totalSize && start <= end)
+        return (valid, start, end)
     }
 
     private func sendSimple(conn: NWConnection, status: String, contentType: String, body: Data) {
@@ -593,13 +947,43 @@ final class LocalHLSServer: @unchecked Sendable {
         ].joined(separator: "\r\n")
         var out = Data(head.utf8)
         out.append(body)
-        sendFinal(conn: conn, data: out)
+        sendFinalGraceful(conn: conn, data: out)
     }
 
-    private func sendFinal(conn: NWConnection, data: Data) {
-        conn.send(content: data, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
-            conn.cancel()
+    /// Sends complete HTTP response with TCP FIN (`finalMessage`) and waits for peer close
+    /// instead of calling `conn.cancel()` immediately (which caused TCP RST / `CannotConnectToHost` on iOS!).
+    private func sendFinalGraceful(conn: NWConnection, data: Data) {
+        conn.send(content: data, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] err in
+            if err != nil {
+                conn.cancel()
+                return
+            }
+            self?.drainAndClose(conn: conn)
         })
+    }
+
+    private func finishGracefully(conn: NWConnection) {
+        conn.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] err in
+            if err != nil {
+                conn.cancel()
+                return
+            }
+            self?.drainAndClose(conn: conn)
+        })
+    }
+
+    private func drainAndClose(conn: NWConnection) {
+        // Wait for peer FIN (or clean 2s fallback timeout) so CoreMedia never receives a premature TCP RST
+        let closeWork = DispatchWorkItem {
+            conn.cancel()
+        }
+        queue.asyncAfter(deadline: .now() + 2.0, execute: closeWork)
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 1024) { _, _, isComplete, error in
+            if isComplete || error != nil {
+                closeWork.cancel()
+                conn.cancel()
+            }
+        }
     }
 }
 

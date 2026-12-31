@@ -20,16 +20,17 @@ struct PlaylistDetailView: View {
 
                 VStack(spacing: 4) {
                     Text(detail?.title ?? summary.title)
-                        .font(.title2.bold())
+                        .font(AeriFont.bold(22))
+                        .tracking(-0.4)
                         .foregroundStyle(theme.primaryText)
                         .multilineTextAlignment(.center)
                     if let sub = detail?.subtitle, !sub.isEmpty {
                         Text(sub)
-                            .font(.subheadline)
+                            .font(AeriFont.regular(14))
                             .foregroundStyle(theme.secondaryText)
                     } else if let tracks = detail?.tracks {
                         Text("\(tracks.count) bài hát")
-                            .font(.subheadline)
+                            .font(AeriFont.regular(14))
                             .foregroundStyle(theme.secondaryText)
                     }
                 }
@@ -41,25 +42,28 @@ struct PlaylistDetailView: View {
                             coordinator.playTracks(tracks, startIndex: 0, title: detail?.title ?? summary.title)
                         } label: {
                             Label("Phát", systemImage: "play.fill")
-                                .font(.system(size: 14, weight: .bold))
+                                .font(AeriFont.semibold(14))
                                 .frame(maxWidth: .infinity)
-                                .padding(.vertical, 11)
-                                .background(theme.accent)
-                                .foregroundStyle(.white)
+                                .padding(.vertical, 12)
+                                .background(theme.primaryText)
+                                .foregroundStyle(theme.background)
                                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                         }
+                        .buttonStyle(AeriScaleButtonStyle())
 
                         Button {
                             coordinator.playTracks(tracks.shuffled(), startIndex: 0, title: detail?.title ?? summary.title)
                         } label: {
                             Label("Trộn", systemImage: "shuffle")
-                                .font(.system(size: 14, weight: .bold))
+                                .font(AeriFont.semibold(14))
                                 .frame(maxWidth: .infinity)
-                                .padding(.vertical, 11)
+                                .padding(.vertical, 12)
                                 .background(theme.cardBackground)
                                 .foregroundStyle(theme.primaryText)
+                                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(theme.hairline, lineWidth: 0.7))
                                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                         }
+                        .buttonStyle(AeriScaleButtonStyle())
 
                         Button {
                             Task { await coordinator.downloads.downloadPlaylist(tracks) }
@@ -121,7 +125,7 @@ struct PlaylistDetailView: View {
                 theme.background
                 LinearGradient(
                     colors: [
-                        theme.accent.opacity(theme == .lightFrost ? 0.14 : 0.24),
+                        coordinator.palette.currentPalette.primary.opacity(theme == .light ? 0.14 : 0.28),
                         Color.clear,
                     ],
                     startPoint: .top,

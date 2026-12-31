@@ -1,8 +1,13 @@
 import SwiftUI
+import UIKit
 
-/// Flagship Apple Music + Spotify hybrid Now Playing experience.
-/// Strictly bounded to the iPhone viewport with clear Back/Dismiss button + swipe-down gesture,
-/// responsive artwork scaling, custom slim scrubber, karaoke lyrics, queue, and Spotify Connect pill.
+/// Authentic Aeri Now Playing experience:
+/// - Liquid Kawarp animated palette backdrop (strictly viewport-bounded)
+/// - Swipe-left/right album cover stage with smooth crossfade dissolve (`cover_fade.rs`)
+/// - Crisp Inter typography, zero clutter badges ("Aeri iPhone" / bitrate tags removed)
+/// - Aeri Heart (Like) + Thumbs-Down (Dislike) micro-animations (`ratings.rs`)
+/// - Aeri custom Seek Bar with live floating timestamp bubble (`SeekBar.kt`)
+/// - True 60fps Karaoke Lyrics with glowing horizontal sweep & depth-of-field blur (`karaoke.rs`)
 struct NowPlayingView: View {
     @EnvironmentObject private var coordinator: AppCoordinator
     @Environment(\.dismiss) private var dismiss
@@ -16,38 +21,12 @@ struct NowPlayingView: View {
     @State private var activePanel: Panel = .player
     @State private var isDraggingSeek: Bool = false
     @State private var dragSeekRatio: Double = 0
+    @State private var showRemainingTime: Bool = false
     @State private var volumeDraft: Double = 1.0
     @State private var dismissDragY: CGFloat = 0
+    @State private var coverDragX: CGFloat = 0
 
     private var theme: AeriTheme { coordinator.themeManager.theme }
-
-    private var currentRatio: Double {
-        if isDraggingSeek { return dragSeekRatio }
-        let dur = Double(coordinator.activeDurationMs)
-        guard dur > 0 else { return 0 }
-        return min(1.0, max(0.0, Double(coordinator.activePositionMs) / dur))
-    }
-
-    private var displayedPosMs: Int64 {
-        if isDraggingSeek {
-            return Int64(dragSeekRatio * Double(coordinator.activeDurationMs))
-        }
-        return coordinator.activePositionMs
-    }
-
-    private var remainingMs: Int64 {
-        max(0, coordinator.activeDurationMs - displayedPosMs)
-    }
-
-    private var audioBadgeText: String {
-        if coordinator.isControllingPC {
-            return "Aeri Link • \(coordinator.activeDeviceDisplayName)"
-        }
-        if let id = coordinator.activeTrack?.id, coordinator.downloads.isDownloaded(id) {
-            return "Offline • M4A"
-        }
-        return "AAC • iPhone"
-    }
 
     var body: some View {
         GeometryReader { geo in
@@ -55,54 +34,62 @@ struct NowPlayingView: View {
             let h = geo.size.height
 
             VStack(spacing: 0) {
-                // Top Drag Handle (Apple Music style)
+                // Top Drag Pill
                 Capsule()
-                    .fill(Color.white.opacity(0.32))
-                    .frame(width: 38, height: 5)
+                    .fill(Color.white.opacity(0.28))
+                    .frame(width: 36, height: 4.5)
                     .padding(.top, 8)
                     .padding(.bottom, 6)
 
-                // Top Navigation Bar — Always visible, unmistakable Back/Dismiss button
+                // Minimal Top Bar (Back chevron + subtle active-panel label + Menu)
                 topHeaderBar
                     .padding(.horizontal, 18)
-                    .padding(.bottom, 6)
+                    .padding(.bottom, 4)
 
-                // Main Content Panel (strictly constrained to screen width `w`)
+                // Active Panel
                 Group {
                     switch activePanel {
                     case .player:
                         playerPanel(width: w, height: h)
                     case .lyrics:
-                        lyricsPanel(width: w)
+                        AeriKaraokeLyricsView(
+                            width: w,
+                            blurEnabled: coordinator.themeManager.lyricsBlurEnabled
+                        )
                     case .queue:
                         queuePanel
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                // Apple Music Signature Bottom Dock (Lyrics • Device Switcher • Queue)
+                // Clean 4-Icon Aeri Bottom Dock (NO noisy pill labels!)
                 bottomDock
-                    .padding(.horizontal, 22)
-                    .padding(.top, 8)
+                    .padding(.horizontal, 28)
+                    .padding(.top, 6)
                     .padding(.bottom, max(12, geo.safeAreaInsets.bottom > 0 ? 6 : 14))
             }
             .frame(width: w, height: h)
             .background {
-                AeriAmbientBackdrop(track: coordinator.activeTrack, fallbackTheme: theme)
+                KawarpBackdropView(
+                    track: coordinator.activeTrack,
+                    palette: coordinator.palette.currentPalette,
+                    animate: coordinator.themeManager.animatedBackdrop && coordinator.activeIsPlaying,
+                    isMinimal: theme == .minimal || theme == .oled
+                )
             }
             .offset(y: max(0, dismissDragY))
             .gesture(
                 DragGesture(minimumDistance: 24)
                     .onChanged { val in
-                        if activePanel == .player && val.translation.height > 0 && abs(val.translation.height) > abs(val.translation.width) {
-                            dismissDragY = val.translation.height * 0.6
+                        if activePanel == .player && val.translation.height > 0 && abs(val.translation.height) > abs(val.translation.width) * 1.3 {
+                            dismissDragY = val.translation.height * 0.65
                         }
                     }
                     .onEnded { val in
-                        if activePanel == .player && val.translation.height > 110 {
+                        if activePanel == .player && val.translation.height > 105 {
                             dismiss()
                         } else {
-                            withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                            withAnimation(.spring(response: 0.3, dampingFraction: 0.82)) {
                                 dismissDragY = 0
                             }
                         }
@@ -112,6 +99,7 @@ struct NowPlayingView: View {
         .preferredColorScheme(.dark)
         .onAppear {
             volumeDraft = coordinator.activeVolume
+            coordinator.palette.update(for: coordinator.activeTrack)
             coordinator.ensureLyricsLoaded()
         }
         .onChange(of: coordinator.activeVolume) { _, newVal in
@@ -122,36 +110,48 @@ struct NowPlayingView: View {
     // MARK: - Top Header Bar
 
     private var topHeaderBar: some View {
-        HStack(spacing: 12) {
+        HStack {
             Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 dismiss()
             } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 16, weight: .bold))
-                }
-                .foregroundStyle(.white)
-                .frame(width: 38, height: 38)
-                .background(Color.white.opacity(0.14))
-                .clipShape(Circle())
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .frame(width: 38, height: 38)
+                    .background(Color.white.opacity(0.10))
+                    .clipShape(Circle())
             }
+            .buttonStyle(AeriScaleButtonStyle())
             .accessibilityLabel("Quay lại")
 
-            Spacer(minLength: 4)
+            Spacer()
 
-            VStack(spacing: 1) {
-                Text(headerSubtitle)
-                    .font(.system(size: 10.5, weight: .bold))
-                    .tracking(0.8)
-                    .foregroundStyle(.white.opacity(0.6))
-                    .lineLimit(1)
-                Text(headerTitle)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.white)
+            if activePanel != .player {
+                Text(activePanel == .lyrics ? "Lời bài hát" : "Tiếp theo")
+                    .font(AeriFont.semibold(14))
+                    .foregroundStyle(.white.opacity(0.85))
+                    .transition(.opacity)
+            } else if coordinator.isControllingPC {
+                HStack(spacing: 5) {
+                    Circle().fill(Color.green).frame(width: 6, height: 6)
+                    Text(coordinator.activeDeviceDisplayName)
+                        .font(AeriFont.medium(12.5))
+                        .foregroundStyle(.white.opacity(0.78))
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Color.white.opacity(0.08))
+                .clipShape(Capsule())
+            } else if let qTitle = coordinator.audio.queueTitle, !qTitle.isEmpty {
+                Text(qTitle)
+                    .font(AeriFont.medium(12.5))
+                    .foregroundStyle(.white.opacity(0.65))
                     .lineLimit(1)
             }
 
-            Spacer(minLength: 4)
+            Spacer()
 
             Menu {
                 if !coordinator.isControllingPC {
@@ -176,11 +176,11 @@ struct NowPlayingView: View {
                     Button {
                         Task {
                             if coordinator.downloads.isDownloaded(track.id) {
-                                coordinator.showToast("Bài hát đã lưu Offline ✓")
+                                coordinator.showToast("Bài hát đã lưu Offline")
                             } else {
-                                coordinator.showToast("Đang tải Offline \"\(track.title)\"...")
+                                coordinator.showToast("Đang tải Offline...")
                                 let ok = await coordinator.downloads.download(track)
-                                coordinator.showToast(ok ? "Đã lưu Offline ✓" : "Tải thất bại")
+                                coordinator.showToast(ok ? "Đã lưu Offline" : "Tải thất bại")
                             }
                         }
                     } label: {
@@ -193,255 +193,211 @@ struct NowPlayingView: View {
                 Button {
                     coordinator.showDeviceSwitcher = true
                 } label: {
-                    Label("Chuyển thiết bị phát (PC / iPhone)", systemImage: "hifispeaker.2")
+                    Label("Chuyển thiết bị phát", systemImage: "hifispeaker.2")
                 }
             } label: {
                 Image(systemName: "ellipsis")
                     .font(.system(size: 16, weight: .bold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(.white.opacity(0.92))
                     .frame(width: 38, height: 38)
-                    .background(Color.white.opacity(0.14))
+                    .background(Color.white.opacity(0.10))
                     .clipShape(Circle())
             }
+            .buttonStyle(AeriScaleButtonStyle())
         }
     }
 
-    private var headerSubtitle: String {
-        switch activePanel {
-        case .player: return "ĐANG PHÁT TỪ"
-        case .lyrics: return "LỜI BÀI HÁT"
-        case .queue: return "TIẾP THEO"
-        }
-    }
-
-    private var headerTitle: String {
-        if let q = coordinator.audio.queueTitle, !q.isEmpty, !coordinator.isControllingPC {
-            return q
-        }
-        return coordinator.activeDeviceDisplayName
-    }
-
-    // MARK: - Compact Track Banner (shown in Lyrics & Queue panels)
-
-    private var compactTrackHeader: some View {
-        HStack(spacing: 12) {
-            if let track = coordinator.activeTrack {
-                ArtworkView(track: track, cornerRadius: 8)
-                    .frame(width: 48, height: 48)
-                    .shadow(color: .black.opacity(0.35), radius: 8, y: 4)
-            }
-            VStack(alignment: .leading, spacing: 2) {
-                Text(coordinator.activeTrack?.title ?? "Chưa có bài hát")
-                    .font(.system(size: 15.5, weight: .bold))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
-                Text(coordinator.activeTrack?.artistLine ?? "—")
-                    .font(.system(size: 13.5))
-                    .foregroundStyle(.white.opacity(0.68))
-                    .lineLimit(1)
-            }
-            Spacer(minLength: 6)
-
-            Button {
-                coordinator.togglePlayPause()
-            } label: {
-                Image(systemName: coordinator.activeIsPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: 18, weight: .bold))
-                    .foregroundStyle(.white)
-                    .frame(width: 38, height: 38)
-                    .background(Color.white.opacity(0.15))
-                    .clipShape(Circle())
-            }
-
-            Button {
-                coordinator.nextTrack()
-            } label: {
-                Image(systemName: "forward.fill")
-                    .font(.system(size: 15, weight: .bold))
-                    .foregroundStyle(.white)
-                    .frame(width: 34, height: 38)
-            }
-        }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 8)
-    }
-
-    // MARK: - Player Panel (Apple Music + Spotify Craft)
+    // MARK: - Player Panel
 
     private func playerPanel(width: CGFloat, height: CGFloat) -> some View {
-        let artSide = min(width - 52, height * 0.39, 340)
+        let artSide = min(width - 48, height * 0.40, 344)
 
         return VStack(spacing: 0) {
-            Spacer(minLength: 4)
+            Spacer(minLength: 6)
 
-            // Hero Artwork with Apple Music spring shrink when paused
-            Group {
+            // Swipeable Cover Art with smooth Aeri crossfade (`cover_fade.rs`)
+            ZStack {
                 if let track = coordinator.activeTrack {
-                    ArtworkView(track: track, cornerRadius: 18)
+                    ArtworkView(track: track, cornerRadius: 16)
+                        .id(track.id)
+                        .transition(.opacity.animation(.easeInOut(duration: 0.45)))
                 } else {
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .fill(Color.white.opacity(0.1))
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .fill(Color.white.opacity(0.08))
                         .overlay(
                             Image(systemName: "music.note")
-                                .font(.system(size: 56))
-                                .foregroundStyle(.white.opacity(0.35))
+                                .font(.system(size: 54))
+                                .foregroundStyle(.white.opacity(0.28))
                         )
                 }
             }
             .frame(width: artSide, height: artSide)
-            .scaleEffect(coordinator.activeIsPlaying ? 1.0 : 0.87)
-            .shadow(color: .black.opacity(0.5), radius: 28, y: 16)
-            .animation(.spring(response: 0.42, dampingFraction: 0.76), value: coordinator.activeIsPlaying)
+            .scaleEffect(coordinator.activeIsPlaying ? 1.0 : 0.89)
+            .offset(x: coverDragX)
+            .rotationEffect(.degrees(Double(coverDragX) * 0.025))
+            .shadow(color: .black.opacity(0.55), radius: 34, y: 18)
+            .animation(.spring(response: 0.44, dampingFraction: 0.76), value: coordinator.activeIsPlaying)
+            .animation(.easeInOut(duration: 0.45), value: coordinator.activeTrack?.id)
+            .gesture(
+                DragGesture(minimumDistance: 18)
+                    .onChanged { val in
+                        if abs(val.translation.width) > abs(val.translation.height) {
+                            coverDragX = val.translation.width * 0.55
+                        }
+                    }
+                    .onEnded { val in
+                        let threshold: CGFloat = 68
+                        if val.translation.width < -threshold {
+                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                            coordinator.nextTrack()
+                        } else if val.translation.width > threshold {
+                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                            coordinator.previousTrack()
+                        }
+                        withAnimation(.spring(response: 0.36, dampingFraction: 0.76)) {
+                            coverDragX = 0
+                        }
+                    }
+            )
 
-            Spacer(minLength: 14)
+            Spacer(minLength: 18)
 
-            // Title + Artist + Actions
-            HStack(alignment: .center, spacing: 12) {
+            // Title + Artist + Aeri Like / Dislike Pair (`hero.webp`)
+            HStack(alignment: .center, spacing: 6) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(coordinator.activeTrack?.title ?? "Chưa có bài hát")
-                        .font(.system(size: 21, weight: .bold))
-                        .foregroundStyle(.white)
+                        .font(AeriFont.bold(22))
+                        .tracking(-0.4)
+                        .foregroundStyle(Color(red: 0.96, green: 0.95, blue: 0.98))
                         .lineLimit(1)
+                        .id("title-\(coordinator.activeTrack?.id ?? "")")
+                        .transition(.opacity)
 
-                    Text(coordinator.activeTrack?.artistLine ?? "Chọn bài hát để bắt đầu")
-                        .font(.system(size: 16, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.72))
+                    Text(coordinator.activeTrack?.artistLine ?? "Chọn bài hát để nghe")
+                        .font(AeriFont.medium(15.5))
+                        .foregroundStyle(Color(red: 0.72, green: 0.70, blue: 0.76))
                         .lineLimit(1)
                 }
+                .animation(.easeInOut(duration: 0.25), value: coordinator.activeTrack?.id)
 
                 Spacer(minLength: 4)
 
-                if let track = coordinator.activeTrack {
-                    let downloaded = coordinator.downloads.isDownloaded(track.id)
-                    let downloading = coordinator.downloads.downloadingIds.contains(track.id)
-                    Button {
-                        Task {
-                            if downloaded {
-                                coordinator.showToast("Bài hát đã sẵn sàng nghe Offline ✓")
-                            } else {
-                                coordinator.showToast("Đang tải Offline...")
-                                let ok = await coordinator.downloads.download(track)
-                                coordinator.showToast(ok ? "Đã lưu Offline ✓" : "Tải thất bại")
-                            }
-                        }
-                    } label: {
-                        Group {
-                            if downloading {
-                                ProgressView().tint(.white).scaleEffect(0.8)
-                            } else {
-                                Image(systemName: downloaded ? "arrow.down.circle.fill" : "arrow.down.circle")
-                                    .font(.system(size: 22))
-                                    .foregroundStyle(downloaded ? Color.green : Color.white.opacity(0.82))
-                            }
-                        }
-                        .frame(width: 36, height: 36)
-                        .background(Color.white.opacity(0.1))
-                        .clipShape(Circle())
-                    }
+                AeriLikeButton(
+                    isLiked: coordinator.activeLiked,
+                    accent: Color(red: 1.0, green: 0.24, blue: 0.34),
+                    size: 21
+                ) {
+                    coordinator.toggleLike()
                 }
 
-                Button {
-                    coordinator.toggleLike()
-                } label: {
-                    Image(systemName: coordinator.activeLiked ? "heart.fill" : "heart")
-                        .font(.system(size: 21, weight: .semibold))
-                        .foregroundStyle(coordinator.activeLiked ? theme.accent : Color.white.opacity(0.85))
-                        .frame(width: 36, height: 36)
-                        .background(Color.white.opacity(0.1))
-                        .clipShape(Circle())
+                AeriDislikeButton(
+                    isDisliked: coordinator.activeDisliked,
+                    size: 19
+                ) {
+                    coordinator.toggleDislike()
                 }
             }
             .padding(.bottom, 16)
 
-            // Custom Apple Music Slim Scrubber
-            appleMusicScrubber
-                .padding(.bottom, 18)
+            // Aeri Custom 60fps Seek Bar with live drag bubble (`SeekBar.kt`)
+            aeriSeekBar
+                .padding(.bottom, 16)
 
-            // Transport Controls (Shuffle • Prev • Play/Pause • Next • Repeat)
+            // Transport Controls (Shuffle • Prev • White Play Circle • Next • Repeat)
             HStack(spacing: 0) {
                 Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     coordinator.toggleShuffle()
                 } label: {
-                    VStack(spacing: 3) {
+                    VStack(spacing: 4) {
                         Image(systemName: "shuffle")
-                            .font(.system(size: 19, weight: .semibold))
-                            .foregroundStyle(coordinator.activeShuffle ? theme.accent : Color.white.opacity(0.68))
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(coordinator.activeShuffle ? Color.white : Color.white.opacity(0.48))
                         Circle()
-                            .fill(coordinator.activeShuffle ? theme.accent : Color.clear)
+                            .fill(coordinator.activeShuffle ? Color.white : Color.clear)
                             .frame(width: 4, height: 4)
                     }
                     .frame(width: 44, height: 44)
                 }
+                .buttonStyle(AeriScaleButtonStyle())
 
                 Spacer(minLength: 4)
 
                 Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     coordinator.previousTrack()
                 } label: {
-                    Image(systemName: "backward.fill")
-                        .font(.system(size: 28, weight: .bold))
+                    Image(systemName: "backward.end.fill")
+                        .font(.system(size: 26, weight: .bold))
                         .foregroundStyle(.white)
                         .frame(width: 52, height: 52)
                 }
+                .buttonStyle(AeriScaleButtonStyle(scale: 0.86))
 
                 Spacer(minLength: 4)
 
                 Button {
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                     coordinator.togglePlayPause()
                 } label: {
                     ZStack {
                         Circle()
                             .fill(Color.white)
                             .frame(width: 68, height: 68)
-                            .shadow(color: .black.opacity(0.35), radius: 14, y: 6)
+                            .shadow(color: .black.opacity(0.32), radius: 16, y: 6)
 
                         if coordinator.activeIsLoading && !coordinator.activeIsPlaying {
                             ProgressView()
                                 .tint(.black)
-                                .scaleEffect(1.1)
+                                .scaleEffect(1.05)
                         } else {
                             Image(systemName: coordinator.activeIsPlaying ? "pause.fill" : "play.fill")
-                                .font(.system(size: 28, weight: .bold))
-                                .foregroundStyle(.black)
+                                .font(.system(size: 27, weight: .bold))
+                                .foregroundStyle(Color(red: 0.06, green: 0.05, blue: 0.08))
                                 .offset(x: coordinator.activeIsPlaying ? 0 : 2)
                         }
                     }
                 }
+                .buttonStyle(AeriScaleButtonStyle(scale: 0.90))
 
                 Spacer(minLength: 4)
 
                 Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     coordinator.nextTrack()
                 } label: {
-                    Image(systemName: "forward.fill")
-                        .font(.system(size: 28, weight: .bold))
+                    Image(systemName: "forward.end.fill")
+                        .font(.system(size: 26, weight: .bold))
                         .foregroundStyle(.white)
                         .frame(width: 52, height: 52)
                 }
+                .buttonStyle(AeriScaleButtonStyle(scale: 0.86))
 
                 Spacer(minLength: 4)
 
                 Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     coordinator.cycleRepeat()
                 } label: {
-                    VStack(spacing: 3) {
+                    VStack(spacing: 4) {
                         Image(systemName: coordinator.activeRepeat == .one ? "repeat.1" : "repeat")
-                            .font(.system(size: 19, weight: .semibold))
-                            .foregroundStyle(coordinator.activeRepeat == .off ? Color.white.opacity(0.68) : theme.accent)
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(coordinator.activeRepeat == .off ? Color.white.opacity(0.48) : Color.white)
                         Circle()
-                            .fill(coordinator.activeRepeat == .off ? Color.clear : theme.accent)
+                            .fill(coordinator.activeRepeat == .off ? Color.clear : Color.white)
                             .frame(width: 4, height: 4)
                     }
                     .frame(width: 44, height: 44)
                 }
+                .buttonStyle(AeriScaleButtonStyle())
             }
             .padding(.bottom, 16)
 
-            // Clean Volume Slider
+            // Clean Minimal Volume Slider
             HStack(spacing: 10) {
                 Image(systemName: "speaker.fill")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.white.opacity(0.55))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.white.opacity(0.48))
 
                 Slider(
                     value: $volumeDraft,
@@ -460,8 +416,8 @@ struct NowPlayingView: View {
                 .tint(.white.opacity(0.85))
 
                 Image(systemName: "speaker.wave.3.fill")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.white.opacity(0.55))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.white.opacity(0.48))
             }
 
             Spacer(minLength: 6)
@@ -469,175 +425,109 @@ struct NowPlayingView: View {
         .padding(.horizontal, 24)
     }
 
-    private var appleMusicScrubber: some View {
-        VStack(spacing: 8) {
-            GeometryReader { barGeo in
-                let barW = max(1, barGeo.size.width)
-                let fillW = barW * currentRatio
+    // MARK: - Aeri Custom Seek Bar (`SeekBar.kt`)
 
-                ZStack(alignment: .leading) {
-                    Capsule()
-                        .fill(Color.white.opacity(0.22))
-                        .frame(height: isDraggingSeek ? 8 : 5)
+    private var aeriSeekBar: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: !coordinator.activeIsPlaying && !isDraggingSeek)) { context in
+            let livePos = coordinator.livePositionMs(at: context.date)
+            let dur = coordinator.activeDurationMs
+            let ratio: Double = isDraggingSeek
+                ? dragSeekRatio
+                : (dur > 0 ? min(1.0, max(0.0, Double(livePos) / Double(dur))) : 0)
+            let shownPosMs: Int64 = isDraggingSeek ? Int64(dragSeekRatio * Double(dur)) : livePos
+            let remaining = max(0, dur - shownPosMs)
 
-                    Capsule()
-                        .fill(coordinator.isControllingPC ? Color.green : Color.white)
-                        .frame(width: fillW, height: isDraggingSeek ? 8 : 5)
+            VStack(spacing: 6) {
+                GeometryReader { barGeo in
+                    let barW = max(1, barGeo.size.width)
+                    let fillW = barW * ratio
+                    let knobSize: CGFloat = isDraggingSeek ? 15 : 10
+
+                    ZStack(alignment: .leading) {
+                        // Live timestamp bubble above thumb while dragging
+                        if isDraggingSeek {
+                            Text(TimeFormatter.format(ms: shownPosMs))
+                                .font(AeriFont.mono(11.5))
+                                .foregroundStyle(.black)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.white)
+                                .clipShape(Capsule())
+                                .shadow(color: .black.opacity(0.35), radius: 6, y: 2)
+                                .position(x: min(max(24, fillW), barW - 24), y: -12)
+                                .transition(.opacity.combined(with: .scale(scale: 0.85)))
+                        }
+
+                        Capsule()
+                            .fill(Color.white.opacity(0.20))
+                            .frame(height: isDraggingSeek ? 6 : 4)
+
+                        Capsule()
+                            .fill(coordinator.isControllingPC ? Color.green : Color.white)
+                            .frame(width: fillW, height: isDraggingSeek ? 6 : 4)
+
+                        Circle()
+                            .fill(Color.white)
+                            .frame(width: knobSize, height: knobSize)
+                            .shadow(color: .black.opacity(0.4), radius: 4, y: 1)
+                            .offset(x: min(max(0, fillW - knobSize / 2), barW - knobSize))
+                    }
+                    .frame(height: 26)
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { value in
+                                let r = min(1.0, max(0.0, value.location.x / barW))
+                                dragSeekRatio = r
+                                if !isDraggingSeek {
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    isDraggingSeek = true
+                                }
+                            }
+                            .onEnded { value in
+                                let r = min(1.0, max(0.0, value.location.x / barW))
+                                let target = Int64(r * Double(dur))
+                                coordinator.seek(toMs: target)
+                                isDraggingSeek = false
+                            }
+                    )
+                    .animation(.easeOut(duration: 0.14), value: isDraggingSeek)
                 }
-                .frame(height: 24)
-                .contentShape(Rectangle())
-                .gesture(
-                    DragGesture(minimumDistance: 0)
-                        .onChanged { value in
-                            let ratio = min(1.0, max(0.0, value.location.x / barW))
-                            dragSeekRatio = ratio
-                            isDraggingSeek = true
-                        }
-                        .onEnded { value in
-                            let ratio = min(1.0, max(0.0, value.location.x / barW))
-                            let target = Int64(ratio * Double(coordinator.activeDurationMs))
-                            coordinator.seek(toMs: target)
-                            isDraggingSeek = false
-                        }
-                )
-                .animation(.easeOut(duration: 0.15), value: isDraggingSeek)
-            }
-            .frame(height: 24)
+                .frame(height: 26)
 
-            HStack {
-                Text(TimeFormatter.format(ms: displayedPosMs))
-                    .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(.white.opacity(0.68))
+                HStack {
+                    Text(TimeFormatter.format(ms: shownPosMs))
+                        .font(AeriFont.mono(12))
+                        .foregroundStyle(.white.opacity(0.62))
 
-                Spacer()
+                    Spacer()
 
-                Text(audioBadgeText)
-                    .font(.system(size: 10.5, weight: .bold))
-                    .foregroundStyle(coordinator.isControllingPC ? Color.green : Color.white.opacity(0.62))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 2.5)
-                    .background(Color.white.opacity(0.1))
-                    .clipShape(Capsule())
-
-                Spacer()
-
-                Text("-\(TimeFormatter.format(ms: remainingMs))")
-                    .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(.white.opacity(0.68))
+                    Button {
+                        showRemainingTime.toggle()
+                    } label: {
+                        Text(showRemainingTime ? "-\(TimeFormatter.format(ms: remaining))" : TimeFormatter.format(ms: dur))
+                            .font(AeriFont.mono(12))
+                            .foregroundStyle(.white.opacity(0.62))
+                    }
+                    .buttonStyle(.plain)
+                }
             }
         }
     }
 
-    // MARK: - Apple Music Karaoke Lyrics Panel (Zero Horizontal Overflow!)
-
-    private func lyricsPanel(width: CGFloat) -> some View {
-        VStack(spacing: 0) {
-            compactTrackHeader
-
-            Divider().overlay(Color.white.opacity(0.12))
-
-            if coordinator.isLoadingLyrics {
-                VStack(spacing: 12) {
-                    Spacer()
-                    ProgressView()
-                        .tint(.white)
-                    Text("Đang tìm lời bài hát...")
-                        .font(.subheadline)
-                        .foregroundStyle(.white.opacity(0.72))
-                    Spacer()
-                }
-            } else if let payload = coordinator.currentLyrics, !payload.synced.isEmpty {
-                let posMs = Int(coordinator.activePositionMs)
-                let activeIdx = payload.synced.lastIndex(where: { $0.timeMs <= posMs + 250 }) ?? -1
-
-                ScrollViewReader { proxy in
-                    ScrollView(showsIndicators: false) {
-                        LazyVStack(alignment: .leading, spacing: 20) {
-                            ForEach(Array(payload.synced.enumerated()), id: \.offset) { idx, line in
-                                Text(line.text)
-                                    .font(.system(size: idx == activeIdx ? 25 : 22, weight: .bold))
-                                    .foregroundStyle(
-                                        idx == activeIdx
-                                            ? Color.white
-                                            : (idx < activeIdx ? Color.white.opacity(0.45) : Color.white.opacity(0.30))
-                                    )
-                                    .multilineTextAlignment(.leading)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .animation(.easeInOut(duration: 0.22), value: activeIdx)
-                                    .id(idx)
-                                    .onTapGesture {
-                                        coordinator.seek(toMs: Int64(line.timeMs))
-                                    }
-                            }
-                        }
-                        .padding(.horizontal, 24)
-                        .padding(.vertical, 28)
-                        .frame(width: width, alignment: .leading)
-                    }
-                    .onChange(of: activeIdx) { _, newIdx in
-                        if newIdx >= 0 {
-                            withAnimation(.easeInOut(duration: 0.35)) {
-                                proxy.scrollTo(newIdx, anchor: .center)
-                            }
-                        }
-                    }
-                }
-            } else if let plain = coordinator.currentLyrics?.plain, !plain.isEmpty {
-                ScrollView(showsIndicators: false) {
-                    Text(plain)
-                        .font(.system(size: 19, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.86))
-                        .lineSpacing(8)
-                        .multilineTextAlignment(.leading)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 24)
-                        .padding(.vertical, 24)
-                }
-            } else {
-                VStack(spacing: 12) {
-                    Spacer()
-                    Image(systemName: "quote.bubble")
-                        .font(.system(size: 42))
-                        .foregroundStyle(.white.opacity(0.35))
-                    Text("Chưa có lời bài hát cho bài này")
-                        .font(.headline)
-                        .foregroundStyle(.white.opacity(0.75))
-                    Text("Bạn có thể quay lại màn hình phát bằng nút bên dưới.")
-                        .font(.caption)
-                        .foregroundStyle(.white.opacity(0.5))
-                    Spacer()
-                }
-                .padding(.horizontal, 24)
-            }
-        }
-    }
-
-    // MARK: - Apple Music Queue Panel
+    // MARK: - Queue Panel
 
     private var queuePanel: some View {
         VStack(alignment: .leading, spacing: 0) {
-            compactTrackHeader
+            compactMiniTrackRow
 
-            Divider().overlay(Color.white.opacity(0.12))
-
-            HStack {
-                Text("Tiếp theo (\(coordinator.activeQueueEntries.count) bài)")
-                    .font(.system(size: 15, weight: .bold))
-                    .foregroundStyle(.white)
-                Spacer()
-                Text(coordinator.activeDeviceDisplayName)
-                    .font(.system(size: 12, weight: .bold))
-                    .foregroundStyle(coordinator.isControllingPC ? Color.green : theme.accent)
-            }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 10)
+            Divider().overlay(Color.white.opacity(0.10))
 
             if coordinator.activeQueueEntries.isEmpty {
                 Spacer()
-                Text("Hàng đợi đang trống.")
-                    .foregroundStyle(.white.opacity(0.6))
+                Text("Hàng đợi đang trống")
+                    .font(AeriFont.medium(15))
+                    .foregroundStyle(.white.opacity(0.55))
                     .frame(maxWidth: .infinity)
                 Spacer()
             } else {
@@ -645,25 +535,25 @@ struct NowPlayingView: View {
                     ForEach(coordinator.activeQueueEntries) { entry in
                         let isCur = entry.index == coordinator.activeQueueIndex
                         HStack(spacing: 12) {
-                            ArtworkView(track: entry.track, cornerRadius: 8)
+                            ArtworkView(track: entry.track, cornerRadius: 7)
                                 .frame(width: 46, height: 46)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(entry.track.title)
-                                    .font(.system(size: 15, weight: isCur ? .bold : .semibold))
-                                    .foregroundStyle(isCur ? theme.accent : .white)
+                                    .font(isCur ? AeriFont.semibold(14.5) : AeriFont.medium(14.5))
+                                    .foregroundStyle(isCur ? .white : .white.opacity(0.88))
                                     .lineLimit(1)
                                 Text(entry.track.artistLine)
-                                    .font(.system(size: 13))
-                                    .foregroundStyle(.white.opacity(0.65))
+                                    .font(AeriFont.regular(12.5))
+                                    .foregroundStyle(.white.opacity(0.55))
                                     .lineLimit(1)
                             }
                             Spacer(minLength: 4)
                             if isCur {
-                                NowPlayingBars(isAnimating: coordinator.activeIsPlaying, color: theme.accent)
+                                NowPlayingBars(isAnimating: coordinator.activeIsPlaying, color: .white)
                             }
                         }
                         .listRowBackground(isCur ? Color.white.opacity(0.08) : Color.clear)
-                        .listRowSeparatorTint(Color.white.opacity(0.08))
+                        .listRowSeparatorTint(Color.white.opacity(0.07))
                         .contentShape(Rectangle())
                         .onTapGesture {
                             coordinator.jumpQueue(entry: entry)
@@ -685,69 +575,436 @@ struct NowPlayingView: View {
         }
     }
 
-    // MARK: - Apple Music Bottom Dock (Lyrics • Spotify Connect Device Pill • Queue)
+    private var compactMiniTrackRow: some View {
+        HStack(spacing: 12) {
+            if let track = coordinator.activeTrack {
+                ArtworkView(track: track, cornerRadius: 8)
+                    .frame(width: 46, height: 46)
+                    .shadow(color: .black.opacity(0.35), radius: 8, y: 4)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(coordinator.activeTrack?.title ?? "Chưa có bài hát")
+                    .font(AeriFont.semibold(15))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                Text(coordinator.activeTrack?.artistLine ?? "")
+                    .font(AeriFont.regular(13))
+                    .foregroundStyle(.white.opacity(0.62))
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 6)
+
+            Button {
+                coordinator.togglePlayPause()
+            } label: {
+                Image(systemName: coordinator.activeIsPlaying ? "pause.fill" : "play.fill")
+                    .font(.system(size: 17, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 38, height: 38)
+                    .background(Color.white.opacity(0.12))
+                    .clipShape(Circle())
+            }
+            .buttonStyle(AeriScaleButtonStyle())
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 10)
+    }
+
+    // MARK: - Minimalist 4-Icon Aeri Bottom Dock
 
     private var bottomDock: some View {
-        HStack(spacing: 12) {
+        HStack {
+            // 1. Karaoke Lyrics
             Button {
-                withAnimation(.easeInOut(duration: 0.22)) {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                withAnimation(.easeInOut(duration: 0.24)) {
                     activePanel = (activePanel == .lyrics) ? .player : .lyrics
                 }
             } label: {
                 Image(systemName: activePanel == .lyrics ? "quote.bubble.fill" : "quote.bubble")
                     .font(.system(size: 19, weight: .semibold))
-                    .foregroundStyle(activePanel == .lyrics ? Color.black : Color.white.opacity(0.85))
-                    .frame(width: 44, height: 38)
-                    .background(activePanel == .lyrics ? Color.white : Color.white.opacity(0.12))
+                    .foregroundStyle(activePanel == .lyrics ? Color.black : Color.white.opacity(0.76))
+                    .frame(width: 46, height: 38)
+                    .background(activePanel == .lyrics ? Color.white : Color.clear)
                     .clipShape(Capsule())
             }
+            .buttonStyle(AeriScaleButtonStyle())
             .accessibilityLabel("Lời bài hát")
 
-            Spacer(minLength: 4)
+            Spacer()
 
+            // 2. Device Switcher (PC <-> iPhone) — clean icon only, subtle green glow when PC active
             Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 coordinator.showDeviceSwitcher = true
             } label: {
-                HStack(spacing: 7) {
-                    Circle()
-                        .fill(coordinator.isControllingPC ? Color.green : theme.accent)
-                        .frame(width: 7, height: 7)
-                    Image(systemName: coordinator.isControllingPC ? "desktopcomputer" : "iphone")
-                        .font(.system(size: 12.5, weight: .bold))
-                    Text(coordinator.isControllingPC
-                         ? coordinator.activeDeviceDisplayName
-                         : (coordinator.link.isConnected ? "iPhone • Chuyển PC" : "iPhone"))
-                        .font(.system(size: 13, weight: .bold))
-                        .lineLimit(1)
+                ZStack(alignment: .topTrailing) {
+                    Image(systemName: coordinator.isControllingPC ? "desktopcomputer" : "hifispeaker.2")
+                        .font(.system(size: 19, weight: .semibold))
+                        .foregroundStyle(coordinator.isControllingPC ? Color.green : Color.white.opacity(0.76))
+                        .frame(width: 46, height: 38)
+                    if coordinator.link.isConnected {
+                        Circle()
+                            .fill(Color.green)
+                            .frame(width: 7, height: 7)
+                            .offset(x: -6, y: 6)
+                    }
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 9)
-                .background(coordinator.isControllingPC ? Color.green.opacity(0.22) : Color.white.opacity(0.14))
-                .foregroundStyle(coordinator.isControllingPC ? Color.green : .white)
-                .overlay(
-                    Capsule().stroke(
-                        coordinator.isControllingPC ? Color.green.opacity(0.5) : Color.white.opacity(0.18),
-                        lineWidth: 1
-                    )
-                )
-                .clipShape(Capsule())
+            }
+            .buttonStyle(AeriScaleButtonStyle())
+            .accessibilityLabel("Thiết bị phát")
+
+            Spacer()
+
+            // 3. Offline Download
+            if let track = coordinator.activeTrack {
+                let downloaded = coordinator.downloads.isDownloaded(track.id)
+                let downloading = coordinator.downloads.downloadingIds.contains(track.id)
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    Task {
+                        if downloaded {
+                            coordinator.showToast("Đã có sẵn Offline")
+                        } else {
+                            coordinator.showToast("Đang tải Offline...")
+                            let ok = await coordinator.downloads.download(track)
+                            coordinator.showToast(ok ? "Đã lưu Offline" : "Tải thất bại")
+                        }
+                    }
+                } label: {
+                    Group {
+                        if downloading {
+                            ProgressView().tint(.white).scaleEffect(0.78)
+                        } else {
+                            Image(systemName: downloaded ? "arrow.down.circle.fill" : "arrow.down.circle")
+                                .font(.system(size: 19, weight: .semibold))
+                                .foregroundStyle(downloaded ? Color.green : Color.white.opacity(0.76))
+                        }
+                    }
+                    .frame(width: 46, height: 38)
+                }
+                .buttonStyle(AeriScaleButtonStyle())
+                .accessibilityLabel("Tải Offline")
             }
 
-            Spacer(minLength: 4)
+            Spacer()
 
+            // 4. Up Next Queue
             Button {
-                withAnimation(.easeInOut(duration: 0.22)) {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                withAnimation(.easeInOut(duration: 0.24)) {
                     activePanel = (activePanel == .queue) ? .player : .queue
                 }
             } label: {
                 Image(systemName: "list.bullet")
                     .font(.system(size: 19, weight: .semibold))
-                    .foregroundStyle(activePanel == .queue ? Color.black : Color.white.opacity(0.85))
-                    .frame(width: 44, height: 38)
-                    .background(activePanel == .queue ? Color.white : Color.white.opacity(0.12))
+                    .foregroundStyle(activePanel == .queue ? Color.black : Color.white.opacity(0.76))
+                    .frame(width: 46, height: 38)
+                    .background(activePanel == .queue ? Color.white : Color.clear)
                     .clipShape(Capsule())
             }
+            .buttonStyle(AeriScaleButtonStyle())
             .accessibilityLabel("Hàng đợi")
         }
+    }
+}
+
+// MARK: - True Aeri 60fps Karaoke Lyrics Renderer (`karaoke.rs` inspired)
+
+private struct AeriKaraokeLyricsView: View {
+    @EnvironmentObject private var coordinator: AppCoordinator
+    let width: CGFloat
+    let blurEnabled: Bool
+
+    @State private var isUserBrowsing: Bool = false
+    @State private var browseResumeTask: Task<Void, Never>?
+    @State private var lastScrolledIndex: Int = -1
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // Compact mini track header
+            HStack(spacing: 12) {
+                if let track = coordinator.activeTrack {
+                    ArtworkView(track: track, cornerRadius: 8)
+                        .frame(width: 46, height: 46)
+                        .shadow(color: .black.opacity(0.35), radius: 8, y: 4)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(coordinator.activeTrack?.title ?? "Chưa có bài hát")
+                        .font(AeriFont.semibold(15))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    Text(coordinator.activeTrack?.artistLine ?? "")
+                        .font(AeriFont.regular(13))
+                        .foregroundStyle(.white.opacity(0.62))
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 6)
+
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    coordinator.togglePlayPause()
+                } label: {
+                    Image(systemName: coordinator.activeIsPlaying ? "pause.fill" : "play.fill")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 36, height: 36)
+                        .background(Color.white.opacity(0.12))
+                        .clipShape(Circle())
+                }
+                .buttonStyle(AeriScaleButtonStyle())
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 8)
+
+            Divider().overlay(Color.white.opacity(0.10))
+
+            if coordinator.isLoadingLyrics {
+                VStack(spacing: 12) {
+                    Spacer()
+                    ProgressView().tint(.white)
+                    Text("Đang tìm lời bài hát...")
+                        .font(AeriFont.medium(14))
+                        .foregroundStyle(.white.opacity(0.65))
+                    Spacer()
+                }
+            } else if let payload = coordinator.currentLyrics, !payload.synced.isEmpty {
+                TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !coordinator.activeIsPlaying)) { context in
+                    let leadMs: Int = payload.isWordSynced ? 150 : 115
+                    let clockMs = Int(coordinator.livePositionMs(at: context.date)) + leadMs
+                    let activeIdx = payload.synced.lastIndex(where: { $0.timeMs <= clockMs }) ?? -1
+
+                    ScrollViewReader { proxy in
+                        ScrollView(showsIndicators: false) {
+                            LazyVStack(alignment: .leading, spacing: 22) {
+                                Spacer().frame(height: 24)
+
+                                ForEach(Array(payload.synced.enumerated()), id: \.offset) { idx, line in
+                                    let dist = activeIdx >= 0 ? abs(idx - activeIdx) : idx
+                                    let isActive = (idx == activeIdx)
+                                    let isPast = (activeIdx >= 0 && idx < activeIdx)
+
+                                    AeriLyricRow(
+                                        line: line,
+                                        clockMs: clockMs,
+                                        isActive: isActive,
+                                        isPast: isPast,
+                                        distance: dist,
+                                        blurEnabled: blurEnabled && !isUserBrowsing
+                                    )
+                                    .id(idx)
+                                    .onTapGesture {
+                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                        isUserBrowsing = false
+                                        coordinator.seek(toMs: Int64(line.timeMs))
+                                    }
+                                }
+
+                                Text("Nguồn lời bài hát: \(payload.source)")
+                                    .font(AeriFont.regular(11.5))
+                                    .foregroundStyle(.white.opacity(0.32))
+                                    .padding(.top, 20)
+
+                                Spacer().frame(height: 120)
+                            }
+                            .padding(.horizontal, 24)
+                            .frame(width: width, alignment: .leading)
+                        }
+                        .simultaneousGesture(
+                            DragGesture(minimumDistance: 12).onChanged { _ in
+                                isUserBrowsing = true
+                                browseResumeTask?.cancel()
+                                browseResumeTask = Task {
+                                    try? await Task.sleep(nanoseconds: 4_500_000_000)
+                                    guard !Task.isCancelled else { return }
+                                    isUserBrowsing = false
+                                }
+                            }
+                        )
+                        .onChange(of: activeIdx) { _, newIdx in
+                            guard newIdx >= 0, newIdx != lastScrolledIndex, !isUserBrowsing else { return }
+                            lastScrolledIndex = newIdx
+                            withAnimation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.65)) {
+                                proxy.scrollTo(newIdx, anchor: UnitPoint(x: 0.5, y: 0.36))
+                            }
+                        }
+                        .onAppear {
+                            if activeIdx >= 0 {
+                                lastScrolledIndex = activeIdx
+                                proxy.scrollTo(activeIdx, anchor: UnitPoint(x: 0.5, y: 0.36))
+                            }
+                        }
+                    }
+                }
+            } else if let plain = coordinator.currentLyrics?.plain, !plain.isEmpty {
+                ScrollView(showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 14) {
+                        Text(plain)
+                            .font(AeriFont.semibold(19))
+                            .foregroundStyle(.white.opacity(0.84))
+                            .lineSpacing(9)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+
+                        if let src = coordinator.currentLyrics?.source {
+                            Text("Nguồn lời bài hát: \(src)")
+                                .font(AeriFont.regular(11.5))
+                                .foregroundStyle(.white.opacity(0.35))
+                                .padding(.top, 12)
+                        }
+                    }
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 24)
+                    .frame(width: width, alignment: .leading)
+                }
+            } else {
+                VStack(spacing: 12) {
+                    Spacer()
+                    Image(systemName: "quote.bubble")
+                        .font(.system(size: 38))
+                        .foregroundStyle(.white.opacity(0.28))
+                    Text("Chưa tìm thấy lời bài hát")
+                        .font(AeriFont.semibold(16))
+                        .foregroundStyle(.white.opacity(0.7))
+                    Spacer()
+                }
+            }
+        }
+    }
+}
+
+/// One Aeri karaoke line with glowing sweep mask, word-level sync support, and depth-of-field blur.
+private struct AeriLyricRow: View {
+    let line: LyricLine
+    let clockMs: Int
+    let isActive: Bool
+    let isPast: Bool
+    let distance: Int
+    let blurEnabled: Bool
+
+    private var lineProgress: Double {
+        if isPast { return 1.0 }
+        guard isActive else { return 0.0 }
+        if !line.words.isEmpty {
+            let totalChars = max(1, line.words.reduce(0) { $0 + max(1, $1.text.count) })
+            var litChars = 0.0
+            for w in line.words {
+                let c = Double(max(1, w.text.count))
+                if clockMs >= w.endMs {
+                    litChars += c
+                } else if clockMs > w.startMs {
+                    let span = max(1.0, Double(w.endMs - w.startMs))
+                    litChars += c * min(1.0, Double(clockMs - w.startMs) / span)
+                }
+            }
+            return min(1.0, max(0.0, litChars / Double(totalChars)))
+        }
+        let span = max(400.0, Double(line.endMs - line.timeMs))
+        return min(1.0, max(0.0, Double(clockMs - line.timeMs) / span))
+    }
+
+    private var dimOpacity: Double {
+        if isActive { return 1.0 }
+        switch distance {
+        case 1: return 0.56
+        case 2: return 0.36
+        default: return 0.22
+        }
+    }
+
+    private var depthBlur: CGFloat {
+        guard blurEnabled && !isActive else { return 0 }
+        switch distance {
+        case 1: return 0.7
+        case 2: return 1.7
+        default: return 2.7
+        }
+    }
+
+    var body: some View {
+        if line.isInstrumental {
+            // Aeri breathing instrumental dots (`• • •`)
+            let p = lineProgress
+            HStack(spacing: 8) {
+                ForEach(0..<3, id: \.self) { i in
+                    let threshold = Double(i) / 3.0
+                    let lit = isActive ? min(1.0, max(0.25, (p - threshold) * 3.0 + 0.25)) : 0.22
+                    Circle()
+                        .fill(Color.white.opacity(lit))
+                        .frame(width: isActive ? 9 : 7, height: isActive ? 9 : 7)
+                        .shadow(color: isActive ? .white.opacity(0.45 * lit) : .clear, radius: 6)
+                }
+            }
+            .padding(.vertical, 6)
+            .opacity(isActive ? 1.0 : 0.35)
+        } else {
+            let fontSize: CGFloat = isActive ? 25 : 23
+            Group {
+                if isActive {
+                    // True Aeri word-by-word flowing karaoke lighting across 1..N wrapped lines!
+                    flowingKaraokeText(fontSize: fontSize)
+                        .tracking(-0.35)
+                        .lineSpacing(4)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .shadow(color: Color.white.opacity(0.32), radius: 9, x: 0, y: 0)
+                } else {
+                    Text(line.text)
+                        .font(AeriFont.bold(fontSize))
+                        .tracking(-0.35)
+                        .lineSpacing(4)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .foregroundStyle(Color.white.opacity(dimOpacity))
+                }
+            }
+            .scaleEffect(isActive ? 1.025 : 0.985, anchor: .leading)
+            .blur(radius: depthBlur)
+            .animation(.easeOut(duration: 0.25), value: isActive)
+            .animation(.easeOut(duration: 0.30), value: blurEnabled)
+        }
+    }
+
+    /// Builds a single native wrapped `Text` whose words light smoothly one-by-one from dim (0.30) to pure white (1.0).
+    /// Uses true word timestamps when available (Unison TTML / enhanced LRC), or character-pro-rated timing (`karaoke.rs`).
+    private func flowingKaraokeText(fontSize: CGFloat) -> Text {
+        let font = AeriFont.bold(fontSize)
+        if !line.words.isEmpty {
+            return line.words.reduce(Text("")) { acc, w in
+                let span = max(120.0, Double(w.endMs - w.startMs))
+                let t = min(1.0, max(0.0, Double(clockMs - w.startMs) / span))
+                let alpha = 0.30 + 0.70 * t
+                return acc + Text(w.text).font(font).foregroundColor(Color.white.opacity(alpha))
+            }
+        }
+
+        // Character-weighted pro-rating across whitespace-separated tokens (mirrors Aeri `karaoke.rs`)
+        let rawWords = line.text.split(separator: " ", omittingEmptySubsequences: false).map(String.init)
+        guard !rawWords.isEmpty else {
+            return Text(line.text).font(font).foregroundColor(.white)
+        }
+        let totalWeight = Double(max(1, rawWords.reduce(0) { $0 + max(1, $1.count) }))
+        let lineSpan = max(450.0, Double(line.endMs - line.timeMs))
+        var cursorWeight = 0.0
+        var built = Text("")
+
+        for (i, token) in rawWords.enumerated() {
+            let weight = Double(max(1, token.count))
+            let startFrac = cursorWeight / totalWeight
+            let endFrac = (cursorWeight + weight) / totalWeight
+            cursorWeight += weight
+
+            let wStart = Double(line.timeMs) + startFrac * lineSpan
+            let wEnd = Double(line.timeMs) + endFrac * lineSpan
+            let wSpan = max(120.0, (wEnd - wStart) * 1.15)
+            let t = min(1.0, max(0.0, (Double(clockMs) - wStart) / wSpan))
+            let alpha = 0.30 + 0.70 * t
+            let piece = (i + 1 < rawWords.count) ? "\(token) " : token
+            built = built + Text(piece).font(font).foregroundColor(Color.white.opacity(alpha))
+        }
+        return built
     }
 }

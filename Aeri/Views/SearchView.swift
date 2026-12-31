@@ -62,7 +62,8 @@ struct SearchView: View {
                     // Spotify-style colorful Browse Genres & Moods grid
                     VStack(alignment: .leading, spacing: 14) {
                         Text("Khám phá theo thể loại")
-                            .font(.system(size: 19, weight: .bold))
+                            .font(AeriFont.bold(19))
+                            .tracking(-0.35)
                             .foregroundStyle(theme.primaryText)
 
                         LazyVGrid(columns: columns, spacing: 12) {
@@ -88,7 +89,8 @@ struct SearchView: View {
                                             .padding(.bottom, 6)
 
                                         Text(card.title)
-                                            .font(.system(size: 15.5, weight: .bold))
+                                            .font(AeriFont.bold(15))
+                                            .tracking(-0.2)
                                             .foregroundStyle(.white)
                                             .multilineTextAlignment(.leading)
                                             .padding(14)

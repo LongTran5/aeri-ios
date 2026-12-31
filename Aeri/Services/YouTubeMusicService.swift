@@ -18,9 +18,68 @@ enum YouTubeMusicError: LocalizedError {
 }
 
 struct YouTubeAuthSession: Codable, Sendable {
-    let cookieHeader: String
-    let sapisid: String
-    let accountName: String?
+    var cookieHeader: String
+    var sapisid: String
+    var sapisid1P: String?
+    var sapisid3P: String?
+    var sessionIndex: Int
+    var pageId: String?
+    var visitorData: String?
+    var accountName: String?
+    var avatarURL: String?
+
+    init(
+        cookieHeader: String,
+        sapisid: String,
+        sapisid1P: String? = nil,
+        sapisid3P: String? = nil,
+        sessionIndex: Int = 0,
+        pageId: String? = nil,
+        visitorData: String? = nil,
+        accountName: String? = nil,
+        avatarURL: String? = nil
+    ) {
+        self.cookieHeader = cookieHeader
+        self.sapisid = sapisid
+        self.sapisid1P = sapisid1P
+        self.sapisid3P = sapisid3P
+        self.sessionIndex = sessionIndex
+        self.pageId = pageId
+        self.visitorData = visitorData
+        self.accountName = accountName
+        self.avatarURL = avatarURL
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case cookieHeader, sapisid, sapisid1P, sapisid3P, sessionIndex, pageId, visitorData, accountName, avatarURL
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.cookieHeader = try c.decode(String.self, forKey: .cookieHeader)
+        self.sapisid = try c.decode(String.self, forKey: .sapisid)
+        self.sapisid1P = try c.decodeIfPresent(String.self, forKey: .sapisid1P)
+        self.sapisid3P = try c.decodeIfPresent(String.self, forKey: .sapisid3P)
+        self.sessionIndex = try c.decodeIfPresent(Int.self, forKey: .sessionIndex) ?? 0
+        self.pageId = try c.decodeIfPresent(String.self, forKey: .pageId)
+        self.visitorData = try c.decodeIfPresent(String.self, forKey: .visitorData)
+        self.accountName = try c.decodeIfPresent(String.self, forKey: .accountName)
+        self.avatarURL = try c.decodeIfPresent(String.self, forKey: .avatarURL)
+    }
+
+    func cookieValue(named name: String) -> String? {
+        for part in cookieHeader.split(separator: ";") {
+            let trimmed = part.trimmingCharacters(in: .whitespaces)
+            if let eq = trimmed.firstIndex(of: "=") {
+                let k = String(trimmed[..<eq]).trimmingCharacters(in: .whitespaces)
+                if k == name {
+                    let v = String(trimmed[trimmed.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+                    return v.isEmpty ? nil : v
+                }
+            }
+        }
+        return nil
+    }
 }
 
 struct ByteRange: Sendable, Equatable {
@@ -41,17 +100,22 @@ struct ResolvedStream: Sendable {
     let isNativeHLS: Bool
 }
 
-/// Standalone YouTube Music InnerTube client running directly on iPhone (no PC required).
-/// Supports optional Google Sign-In (`SAPISIDHASH`) to access private playlists & Liked Music.
+/// Standalone YouTube Music InnerTube client matching Aeri Desktop (`ytmapi.rs`, `webmusic.rs`, `ytm.rs`).
+/// Supports full Google Sign-In (`SAPISIDHASH` + `SAPISID1PHASH` + `SAPISID3PHASH`, Brand Accounts via `X-Goog-PageId`,
+/// `X-Origin`, `X-Goog-Visitor-Id`) to sync the exact same playlists & Liked Music as Aeri PC.
 actor YouTubeMusicService {
     static let shared = YouTubeMusicService()
 
     private static let authKey = "aeri_ytm_auth_session_v1"
-    private let webUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
+    private let webUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
     private let iosUA = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)"
+    private let androidMusicUA = "com.google.android.apps.youtube.music/9.50.51 (Linux; U; Android 14) gzip"
     private let origin = "https://music.youtube.com"
+    private let webRemixVersion = "1.20261006.10.00"
+    private let savedPlaylistsContinuation = "4qmFsgIrEhdGRW11c2ljX2xpa2VkX3BsYXlsaXN0cxoQZ2dNR0tnUUlBQkFCb0FZQg%3D%3D"
 
     private var authSession: YouTubeAuthSession?
+    private var anonymousVisitorData: String?
     private var streamCache: [String: ResolvedStream] = [:]
 
     init() {
@@ -78,20 +142,119 @@ actor YouTubeMusicService {
         KeychainStore.delete(forKey: Self.authKey)
     }
 
-    // MARK: - SAPISIDHASH Auth Header
+    // MARK: - Full Aeri Desktop Session Hydration (Brand Accounts, Visitor Data, Account Menu)
 
-    private func sapisidAuthHeader(sapisid: String) -> String {
-        let ts = Int(Date().timeIntervalSince1970)
-        let raw = "\(ts) \(sapisid) \(origin)"
-        let digest = Insecure.SHA1.hash(data: Data(raw.utf8))
-        let hex = digest.map { String(format: "%02x", $0) }.joined()
-        return "SAPISIDHASH \(ts)_\(hex)"
+    /// Mirrors Aeri Desktop's `session_from_cookie` + `account_menu`: upgrades saved cookies
+    /// with Brand Channel `X-Goog-PageId`, `SESSION_INDEX`, `VISITOR_DATA`, account name, and avatar.
+    @discardableResult
+    func hydrateSessionIfNeeded() async -> YouTubeAuthSession? {
+        guard var session = authSession else { return nil }
+
+        // Ensure 1P/3P SAPISID slots are extracted from cookieHeader if upgraded from v1.0.x
+        if session.sapisid1P == nil { session.sapisid1P = session.cookieValue(named: "__Secure-1PAPISID") }
+        if session.sapisid3P == nil { session.sapisid3P = session.cookieValue(named: "__Secure-3PAPISID") }
+        if let rawSap = session.cookieValue(named: "SAPISID"), !rawSap.isEmpty {
+            session.sapisid = rawSap
+        }
+
+        // 1. Inspect youtube.com results page for DATASYNC_ID / SESSION_INDEX / VISITOR_DATA (like ytmapi.rs)
+        if session.visitorData == nil || session.pageId == nil {
+            if let url = URL(string: "https://www.youtube.com/results?search_query=") {
+                var req = URLRequest(url: url)
+                req.timeoutInterval = 12
+                req.setValue(webUA, forHTTPHeaderField: "User-Agent")
+                req.setValue(session.cookieHeader, forHTTPHeaderField: "Cookie")
+                if let (data, _) = try? await URLSession.shared.data(for: req),
+                   let html = String(data: data, encoding: .utf8) {
+                    if let vis = Self.between(html, "\"VISITOR_DATA\":\"", "\""), !vis.isEmpty {
+                        session.visitorData = session.visitorData ?? vis
+                    }
+                    if let idxStr = Self.between(html, "\"SESSION_INDEX\":\"", "\""), let idx = Int(idxStr) {
+                        session.sessionIndex = idx
+                    }
+                    if session.pageId == nil, let ds = Self.between(html, "\"datasyncId\":\"", "\"") {
+                        let parts = ds.components(separatedBy: "||")
+                        if parts.count == 2 && !parts[0].isEmpty && !parts[1].isEmpty {
+                            session.pageId = parts[0]
+                        }
+                    }
+                }
+            }
+        }
+
+        authSession = session
+        _ = KeychainStore.saveCodable(session, forKey: Self.authKey)
+
+        // 2. Call `account/account_menu` on music.youtube.com to fetch exact name, avatar & response datasyncId
+        if let menu = try? await ytmPost(endpoint: "account/account_menu", body: [:], authenticated: true) {
+            if let rc = menu["responseContext"] as? [String: Any] {
+                if let vis = rc["visitorData"] as? String, !vis.isEmpty, session.visitorData == nil {
+                    session.visitorData = vis
+                }
+                if let ds = rc["datasyncId"] as? String, session.pageId == nil {
+                    let parts = ds.components(separatedBy: "||")
+                    if parts.count == 2 && !parts[0].isEmpty && !parts[1].isEmpty {
+                        session.pageId = parts[0]
+                    }
+                }
+            }
+            if let actions = menu["actions"] as? [[String: Any]] {
+                for act in actions {
+                    let renderer = ((((act["openPopupAction"] as? [String: Any])?["popup"] as? [String: Any])?["multiPageMenuRenderer"] as? [String: Any])?["header"] as? [String: Any])?["activeAccountHeaderRenderer"] as? [String: Any]
+                    if let renderer {
+                        if let name = runsText(renderer["accountName"]), !name.isEmpty {
+                            session.accountName = name
+                        }
+                        let thumbs = extractRawThumbs((renderer["accountPhoto"] as? [String: Any])?["thumbnails"] as? [[String: Any]])
+                        if let best = thumbs.max(by: { $0.width < $1.width })?.url {
+                            session.avatarURL = best
+                        }
+                        break
+                    }
+                }
+            }
+            authSession = session
+            _ = KeychainStore.saveCodable(session, forKey: Self.authKey)
+        }
+
+        return authSession
     }
 
-    // MARK: - InnerTube WEB_REMIX Request
+    private static func between(_ haystack: String, _ prefix: String, _ suffix: String) -> String? {
+        guard let startRange = haystack.range(of: prefix) else { return nil }
+        let rest = haystack[startRange.upperBound...]
+        guard let endRange = rest.range(of: suffix) else { return nil }
+        return String(rest[..<endRange.lowerBound])
+    }
+
+    // MARK: - Full SAPISIDHASH / SAPISID1PHASH / SAPISID3PHASH Auth Header (`webmusic.rs`)
+
+    private func sha1Hex(_ input: String) -> String {
+        let digest = Insecure.SHA1.hash(data: Data(input.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func authorizationHeader(for session: YouTubeAuthSession) -> String {
+        let ts = Int(Date().timeIntervalSince1970)
+        var parts: [String] = []
+
+        let sap0 = session.cookieValue(named: "SAPISID") ?? session.sapisid
+        if !sap0.isEmpty {
+            parts.append("SAPISIDHASH \(ts)_\(sha1Hex("\(ts) \(sap0) \(origin)"))")
+        }
+        if let sap1 = session.cookieValue(named: "__Secure-1PAPISID") ?? session.sapisid1P, !sap1.isEmpty {
+            parts.append("SAPISID1PHASH \(ts)_\(sha1Hex("\(ts) \(sap1) \(origin)"))")
+        }
+        if let sap3 = session.cookieValue(named: "__Secure-3PAPISID") ?? session.sapisid3P, !sap3.isEmpty {
+            parts.append("SAPISID3PHASH \(ts)_\(sha1Hex("\(ts) \(sap3) \(origin)"))")
+        }
+        return parts.joined(separator: " ")
+    }
+
+    // MARK: - InnerTube WEB_REMIX Request (Exact Aeri Desktop `ytmapi.rs` Headers)
 
     private func ytmPost(endpoint: String, body: [String: Any], authenticated: Bool = true) async throws -> [String: Any] {
-        guard let url = URL(string: "https://music.youtube.com/youtubei/v1/\(endpoint)?prettyPrint=false") else {
+        guard let url = URL(string: "\(origin)/youtubei/v1/\(endpoint)?prettyPrint=false") else {
             throw YouTubeMusicError.parseFailed
         }
         var req = URLRequest(url: url)
@@ -99,25 +262,47 @@ actor YouTubeMusicService {
         req.timeoutInterval = 15
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue(origin, forHTTPHeaderField: "Origin")
+        req.setValue(origin, forHTTPHeaderField: "X-Origin")
         req.setValue("\(origin)/", forHTTPHeaderField: "Referer")
         req.setValue(webUA, forHTTPHeaderField: "User-Agent")
         req.setValue("67", forHTTPHeaderField: "X-YouTube-Client-Name")
-        req.setValue("1.20251201.03.00", forHTTPHeaderField: "X-YouTube-Client-Version")
+        req.setValue(webRemixVersion, forHTTPHeaderField: "X-YouTube-Client-Version")
 
+        let visitor: String?
         if authenticated, let session = authSession {
             req.setValue(session.cookieHeader, forHTTPHeaderField: "Cookie")
-            req.setValue(sapisidAuthHeader(sapisid: session.sapisid), forHTTPHeaderField: "Authorization")
-            req.setValue("0", forHTTPHeaderField: "X-Goog-AuthUser")
+            req.setValue(authorizationHeader(for: session), forHTTPHeaderField: "Authorization")
+            req.setValue(String(session.sessionIndex), forHTTPHeaderField: "X-Goog-AuthUser")
+            if let pageId = session.pageId, !pageId.isEmpty {
+                req.setValue(pageId, forHTTPHeaderField: "X-Goog-PageId")
+            }
+            visitor = session.visitorData
+        } else {
+            req.setValue("SOCS=CAISAiAD", forHTTPHeaderField: "Cookie")
+            visitor = anonymousVisitorData
+        }
+
+        if let visitor, !visitor.isEmpty {
+            req.setValue(visitor, forHTTPHeaderField: "X-Goog-Visitor-Id")
+        }
+
+        var clientDict: [String: Any] = [
+            "clientName": "WEB_REMIX",
+            "clientVersion": webRemixVersion,
+            "platform": "DESKTOP",
+            "originalUrl": origin,
+            "hl": "vi",
+            "gl": "VN",
+        ]
+        if let visitor, !visitor.isEmpty {
+            clientDict["visitorData"] = visitor
         }
 
         var fullBody = body
         fullBody["context"] = [
-            "client": [
-                "clientName": "WEB_REMIX",
-                "clientVersion": "1.20251201.03.00",
-                "hl": "vi",
-                "gl": "VN",
-            ]
+            "client": clientDict,
+            "request": ["useSsl": true],
+            "user": ["lockedSafetyMode": false],
         ]
         req.httpBody = try JSONSerialization.data(withJSONObject: fullBody)
 
@@ -128,10 +313,14 @@ actor YouTubeMusicService {
         guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw YouTubeMusicError.parseFailed
         }
+        if !authenticated, anonymousVisitorData == nil,
+           let vis = (obj["responseContext"] as? [String: Any])?["visitorData"] as? String, !vis.isEmpty {
+            anonymousVisitorData = vis
+        }
         return obj
     }
 
-    // MARK: - Home & Library
+    // MARK: - Home & Library (Exact Aeri Desktop `saved_playlists` + Full Multi-Path Sync)
 
     func fetchHome() async throws -> (quickPicks: [Track], playlists: [PlaylistSummary]) {
         let json = try await ytmPost(endpoint: "browse", body: ["browseId": "FEmusic_home"])
@@ -166,34 +355,135 @@ actor YouTubeMusicService {
         return (Array(tracks.prefix(24)), Array(playlists.prefix(16)))
     }
 
+    /// Syncs the user's exact YouTube Music playlists matching Aeri Desktop (`ytm.rs::saved_playlists`).
     func fetchLibraryPlaylists() async throws -> [PlaylistSummary] {
         guard authSession != nil else { return [] }
-        let json = try await ytmPost(endpoint: "browse", body: ["browseId": "FEmusic_liked_playlists"])
+
         var result: [PlaylistSummary] = [
             PlaylistSummary(
                 id: "LM",
                 title: "Nhạc đã thích",
-                subtitle: "Playlist tự động từ tài khoản Google",
+                subtitle: "Playlist từ tài khoản Google",
                 coverURL: "https://www.gstatic.com/youtube/media/ytm/images/pbg/liked-songs-delhi-576.png",
                 isAlbum: false
             )
         ]
-        var seen = Set<String>(["LM"])
+        var seen = Set<String>(["LM", "VLLM"])
 
-        let tabs = (((json["contents"] as? [String: Any])?["singleColumnBrowseResultsRenderer"] as? [String: Any])?["tabs"] as? [[String: Any]]) ?? []
-        let sections = ((((tabs.first?["tabRenderer"] as? [String: Any])?["content"] as? [String: Any])?["sectionListRenderer"] as? [String: Any])?["contents"] as? [[String: Any]]) ?? []
+        func collect(from sections: [[String: Any]]) -> String? {
+            var nextToken: String? = nil
+            for sec in sections {
+                // Direct gridRenderer
+                if let grid = sec["gridRenderer"] as? [String: Any] {
+                    let items = (grid["items"] as? [[String: Any]]) ?? []
+                    for item in items {
+                        if let pl = parseTwoRowItem(item), seen.insert(pl.id).inserted {
+                            result.append(pl)
+                        }
+                    }
+                    if nextToken == nil { nextToken = extractGridNextToken(grid) }
+                }
+                // Nested itemSectionRenderer -> contents -> gridRenderer / musicShelfRenderer
+                if let itemSec = sec["itemSectionRenderer"] as? [String: Any],
+                   let subContents = itemSec["contents"] as? [[String: Any]] {
+                    if let subTok = collect(from: subContents), nextToken == nil {
+                        nextToken = subTok
+                    }
+                }
+                // Carousel shelf
+                if let carousel = sec["musicCarouselShelfRenderer"] as? [String: Any],
+                   let items = carousel["contents"] as? [[String: Any]] {
+                    for item in items {
+                        if let pl = parseTwoRowItem(item), seen.insert(pl.id).inserted {
+                            result.append(pl)
+                        }
+                    }
+                }
+                // Music shelf list items
+                if let shelf = sec["musicShelfRenderer"] as? [String: Any],
+                   let items = shelf["contents"] as? [[String: Any]] {
+                    for item in items {
+                        if let pl = parseResponsivePlaylistItem(item), seen.insert(pl.id).inserted {
+                            result.append(pl)
+                        }
+                    }
+                }
+            }
+            return nextToken
+        }
 
-        for sec in sections {
-            if let grid = sec["gridRenderer"] as? [String: Any],
-               let items = grid["items"] as? [[String: Any]] {
+        // 1. Primary path: exact Aeri Desktop `saved_playlists` continuation token
+        if let json = try? await ytmPost(endpoint: "browse", body: ["continuation": savedPlaylistsContinuation]) {
+            let contSections = (((json["continuationContents"] as? [String: Any])?["sectionListContinuation"] as? [String: Any])?["contents"] as? [[String: Any]]) ?? []
+            var nextToken = collect(from: contSections)
+            var pages = 0
+            while let tok = nextToken, pages < 5 {
+                pages += 1
+                guard let pageJson = try? await ytmPost(endpoint: "browse", body: ["continuation": tok]) else { break }
+                let (items, moreToken) = extractContinuationGridItems(pageJson)
+                if items.isEmpty { break }
                 for item in items {
                     if let pl = parseTwoRowItem(item), seen.insert(pl.id).inserted {
                         result.append(pl)
                     }
                 }
+                nextToken = moreToken
             }
         }
+
+        // 2. Fallback / supplement: `FEmusic_liked_playlists` + `FEmusic_library_landing`
+        if result.count <= 1 {
+            for browseId in ["FEmusic_liked_playlists", "FEmusic_library_landing"] {
+                if let json = try? await ytmPost(endpoint: "browse", body: ["browseId": browseId]) {
+                    let tabs = (((json["contents"] as? [String: Any])?["singleColumnBrowseResultsRenderer"] as? [String: Any])?["tabs"] as? [[String: Any]]) ?? []
+                    let sections = ((((tabs.first?["tabRenderer"] as? [String: Any])?["content"] as? [String: Any])?["sectionListRenderer"] as? [String: Any])?["contents"] as? [[String: Any]]) ?? []
+                    _ = collect(from: sections)
+                }
+                if result.count > 1 { break }
+            }
+        }
+
         return result
+    }
+
+    private func extractGridNextToken(_ grid: [String: Any]) -> String? {
+        if let conts = grid["continuations"] as? [[String: Any]],
+           let tok = ((conts.first?["nextContinuationData"] as? [String: Any])?["continuation"] as? String), !tok.isEmpty {
+            return tok
+        }
+        if let items = grid["items"] as? [[String: Any]] {
+            return extractTrailingToken(items)
+        }
+        return nil
+    }
+
+    private func extractTrailingToken(_ items: [[String: Any]]) -> String? {
+        for item in items {
+            guard let ep = (item["continuationItemRenderer"] as? [String: Any])?["continuationEndpoint"] as? [String: Any] else { continue }
+            if let tok = (ep["continuationCommand"] as? [String: Any])?["token"] as? String, !tok.isEmpty {
+                return tok
+            }
+            if let cmds = (ep["commandExecutorCommand"] as? [String: Any])?["commands"] as? [[String: Any]] {
+                for c in cmds {
+                    if let tok = (c["continuationCommand"] as? [String: Any])?["token"] as? String, !tok.isEmpty {
+                        return tok
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    private func extractContinuationGridItems(_ json: [String: Any]) -> ([[String: Any]], String?) {
+        if let actions = json["onResponseReceivedActions"] as? [[String: Any]],
+           let items = ((actions.first?["appendContinuationItemsAction"] as? [String: Any])?["continuationItems"] as? [[String: Any]]) {
+            return (items, extractTrailingToken(items))
+        }
+        if let grid = ((json["continuationContents"] as? [String: Any])?["gridContinuation"] as? [String: Any]),
+           let items = grid["items"] as? [[String: Any]] {
+            return (items, extractGridNextToken(grid))
+        }
+        return ([], nil)
     }
 
     // MARK: - Search
@@ -335,7 +625,72 @@ actor YouTubeMusicService {
         return tracks
     }
 
-    // MARK: - Like / Unlike Sync (when signed in)
+    // MARK: - YouTube Music Timed & Plain Lyrics (`ytm.rs::lyrics` + `innertube.rs::timed_lyrics`)
+
+    func fetchYouTubeLyrics(videoId: String) async -> (synced: [LyricLine], plain: String?)? {
+        guard Track.isValidVideoId(videoId) else { return nil }
+        guard let watch = try? await ytmPost(endpoint: "next", body: ["videoId": videoId], authenticated: false) else {
+            return nil
+        }
+        let tabs = ((((watch["contents"] as? [String: Any])?["singleColumnMusicWatchNextResultsRenderer"] as? [String: Any])?["tabbedRenderer"] as? [String: Any])?["watchNextTabbedResultsRenderer"] as? [String: Any])?["tabs"] as? [[String: Any]] ?? []
+        guard let mplyId = tabs.compactMap({ (($0["tabRenderer"] as? [String: Any])?["endpoint"] as? [String: Any]).flatMap { ($0["browseEndpoint"] as? [String: Any])?["browseId"] as? String } }).first(where: { $0.hasPrefix("MPLY") }) else {
+            return nil
+        }
+
+        // 1. Try ANDROID_MUSIC timedLyricsData first (returns cueRange millisecond sync when available)
+        var synced: [LyricLine] = []
+        var plainLines: [String] = []
+        if let url = URL(string: "\(origin)/youtubei/v1/browse?prettyPrint=false") {
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 8
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue(androidMusicUA, forHTTPHeaderField: "User-Agent")
+            req.setValue("21", forHTTPHeaderField: "X-YouTube-Client-Name")
+            req.setValue("9.50.51", forHTTPHeaderField: "X-YouTube-Client-Version")
+            let body: [String: Any] = [
+                "context": ["client": ["clientName": "ANDROID_MUSIC", "clientVersion": "9.50.51", "hl": "en", "gl": "US"]],
+                "browseId": mplyId,
+            ]
+            req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+            if let (data, resp) = try? await URLSession.shared.data(for: req),
+               let http = resp as? HTTPURLResponse, http.statusCode == 200,
+               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                let timed = (((((((json["contents"] as? [String: Any])?["elementRenderer"] as? [String: Any])?["newElement"] as? [String: Any])?["type"] as? [String: Any])?["componentType"] as? [String: Any])?["model"] as? [String: Any])?["timedLyricsModel"] as? [String: Any])
+                    .flatMap { ($0["lyricsData"] as? [String: Any])?["timedLyricsData"] as? [[String: Any]] } ?? []
+                for entry in timed {
+                    let lineText = ((entry["lyricLine"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !lineText.isEmpty else { continue }
+                    plainLines.append(lineText)
+                    if let cue = entry["cueRange"] as? [String: Any],
+                       let startMs = parseInt64(cue["startTimeMilliseconds"]) {
+                        let endMs = parseInt64(cue["endTimeMilliseconds"]) ?? 0
+                        synced.append(LyricLine(timeMs: Int(startMs), endMs: Int(endMs), text: lineText))
+                    }
+                }
+            }
+        }
+
+        if !synced.isEmpty {
+            return (synced, plainLines.isEmpty ? nil : plainLines.joined(separator: "\n"))
+        }
+
+        // 2. Fallback to WEB_REMIX plain description
+        if let webPage = try? await ytmPost(endpoint: "browse", body: ["browseId": mplyId], authenticated: false) {
+            let secs = (((webPage["contents"] as? [String: Any])?["sectionListRenderer"] as? [String: Any])?["contents"] as? [[String: Any]]) ?? []
+            let joined = secs.compactMap { runsText(($0["musicDescriptionShelfRenderer"] as? [String: Any])?["description"]) }.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !joined.isEmpty {
+                return ([], joined)
+            }
+        }
+
+        if !plainLines.isEmpty {
+            return ([], plainLines.joined(separator: "\n"))
+        }
+        return nil
+    }
+
+    // MARK: - Like / Dislike Sync (when signed in)
 
     func rateSong(videoId: String, liked: Bool) async {
         guard authSession != nil, Track.isValidVideoId(videoId) else { return }
@@ -343,7 +698,13 @@ actor YouTubeMusicService {
         _ = try? await ytmPost(endpoint: endpoint, body: ["target": ["videoId": videoId]])
     }
 
-    // MARK: - Direct High-Bitrate M4A Audio Stream Resolver (iOS AVPlayer native)
+    func dislikeSong(videoId: String, disliked: Bool) async {
+        guard authSession != nil, Track.isValidVideoId(videoId) else { return }
+        let endpoint = disliked ? "like/dislike" : "like/removelike"
+        _ = try? await ytmPost(endpoint: endpoint, body: ["target": ["videoId": videoId]])
+    }
+
+    // MARK: - Direct High-Bitrate M4A Audio Stream Resolver
 
     func resolveAudioStream(videoId: String, forceRefresh: Bool = false) async throws -> ResolvedStream {
         guard Track.isValidVideoId(videoId) else { throw YouTubeMusicError.invalidVideoId }
@@ -352,7 +713,6 @@ actor YouTubeMusicService {
             return cached
         }
 
-        // Try IOS client first (returns direct M4A/AAC adaptive formats without JS cipher), then IOS_MUSIC fallback
         let clients: [(name: String, ver: String, ua: String)] = [
             ("IOS", "20.10.4", iosUA),
             ("IOS_MUSIC", "7.31", "com.google.ios.youtubemusic/7.31 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)"),
@@ -414,7 +774,6 @@ actor YouTubeMusicService {
             .sorted { a, b in
                 let aItag = (a["itag"] as? NSNumber)?.intValue ?? 0
                 let bItag = (b["itag"] as? NSNumber)?.intValue ?? 0
-                // Prefer itag 140 (128kbps AAC-LC, universal iOS hardware decode)
                 if (aItag == 140) != (bItag == 140) { return aItag == 140 }
                 return ((a["bitrate"] as? NSNumber)?.intValue ?? 0) > ((b["bitrate"] as? NSNumber)?.intValue ?? 0)
             }
@@ -449,12 +808,13 @@ actor YouTubeMusicService {
         throw YouTubeMusicError.noPlayableStream
     }
 
-    /// Downloads the tiny (~300–500 byte) `sidx` index box for a fragmented `ftypdash` stream.
     func fetchSidxData(for stream: ResolvedStream) async throws -> Data? {
         guard let idx = stream.indexRange, idx.length > 0, idx.length <= 1_048_576 else { return nil }
-        var req = URLRequest(url: stream.url)
+        let raw = stream.url.absoluteString
+        let sep = raw.contains("?") ? "&" : "?"
+        let fetchURL = URL(string: "\(raw)\(sep)range=\(idx.start)-\(idx.end)") ?? stream.url
+        var req = URLRequest(url: fetchURL)
         req.timeoutInterval = 12
-        req.setValue("bytes=\(idx.start)-\(idx.end)", forHTTPHeaderField: "Range")
         req.setValue(stream.userAgent, forHTTPHeaderField: "User-Agent")
         let (data, response) = try await URLSession.shared.data(for: req)
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
@@ -602,6 +962,8 @@ actor YouTubeMusicService {
         guard let r = item["musicTwoRowItemRenderer"] as? [String: Any] else { return nil }
         let browseId = ((r["navigationEndpoint"] as? [String: Any])?["browseEndpoint"] as? [String: Any])?["browseId"] as? String
         guard let browseId, !browseId.isEmpty else { return nil }
+        // Skip "New playlist" / "Episodes for later" special action tiles without valid playlist prefix
+        if browseId == "FEmusic_new_playlist" { return nil }
         let title = runsText(r["title"]) ?? "Playlist"
         let subtitle = runsText(r["subtitle"]) ?? ""
         let cover = extractThumbs(from: ["thumbnail": r["thumbnailRenderer"] as Any]).max(by: { $0.width < $1.width })?.url

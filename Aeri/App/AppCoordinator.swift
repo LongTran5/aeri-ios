@@ -14,9 +14,12 @@ final class AppCoordinator: ObservableObject {
     let downloads = DownloadManager.shared
     let updater = UpdateManager.shared
     let themeManager = ThemeManager.shared
+    let palette = CoverColorExtractor.shared
 
     @Published var deviceMode: DeviceMode = .phone
     @Published var isSignedIn: Bool = false
+    @Published var accountName: String?
+    @Published var accountAvatarURL: URL?
     @Published var homeQuickPicks: [Track] = []
     @Published var homePlaylists: [PlaylistSummary] = []
     @Published var libraryPlaylists: [PlaylistSummary] = []
@@ -48,10 +51,17 @@ final class AppCoordinator: ObservableObject {
     }
 
     func onAppLaunch() {
+        LocalHLSServer.shared.warmUp()
         link.start()
         updater.checkOnLaunchIfEnabled()
         Task {
             isSignedIn = await YouTubeMusicService.shared.isSignedIn()
+            if isSignedIn {
+                if let hydrated = await YouTubeMusicService.shared.hydrateSessionIfNeeded() {
+                    accountName = hydrated.accountName
+                    accountAvatarURL = hydrated.avatarURL.flatMap(URL.init(string:))
+                }
+            }
             await loadHomeAndLibrary()
         }
     }
@@ -74,6 +84,9 @@ final class AppCoordinator: ObservableObject {
         themeManager.objectWillChange
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
+        palette.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
 
         link.$isConnected
             .sink { [weak self] connected in
@@ -91,12 +104,14 @@ final class AppCoordinator: ObservableObject {
                 if !self.manualModeChosen && state.track != nil && (state.playing || self.audio.currentTrack == nil) {
                     self.deviceMode = .pc
                 }
+                self.palette.update(for: self.activeTrack)
                 self.ensureLyricsLoaded()
             }
             .store(in: &cancellables)
 
         audio.onStateChanged = { [weak self] in
             guard let self else { return }
+            self.palette.update(for: self.activeTrack)
             self.ensureLyricsLoaded()
             self.reportPhoneStateToDesktop()
         }
@@ -184,6 +199,10 @@ final class AppCoordinator: ObservableObject {
                 if let on = cmd["value"] as? Bool, let track = self.audio.currentTrack {
                     self.downloads.setLiked(track, liked: on)
                 }
+            case "dislike":
+                if let on = cmd["value"] as? Bool, let track = self.audio.currentTrack {
+                    self.downloads.setDisliked(track, disliked: on)
+                }
             case "jump":
                 if let idx = (cmd["index"] as? NSNumber)?.intValue {
                     self.audio.jump(to: idx)
@@ -239,7 +258,7 @@ final class AppCoordinator: ObservableObject {
             posMs: audio.positionMs,
             durMs: audio.durationMs,
             liked: track.map { downloads.isLiked($0.id) } ?? false,
-            disliked: false,
+            disliked: track.map { downloads.isDisliked($0.id) } ?? false,
             repeatMode: audio.repeatMode,
             shuffle: audio.isShuffle,
             volume: audio.volume,
@@ -274,6 +293,14 @@ final class AppCoordinator: ObservableObject {
         isControllingPC ? pcDisplayPosMs : audio.positionMs
     }
 
+    /// 60fps/120fps interpolated live playback position for silky Aeri karaoke lyrics & seek bar.
+    func livePositionMs(at now: Date = Date()) -> Int64 {
+        if isControllingPC {
+            return link.desktopState?.estimatedPositionMs(at: now) ?? pcDisplayPosMs
+        }
+        return audio.interpolatedPositionMs(at: now)
+    }
+
     var activeDurationMs: Int64 {
         if isControllingPC {
             let d = link.desktopState?.durMs ?? 0
@@ -286,6 +313,12 @@ final class AppCoordinator: ObservableObject {
         if isControllingPC { return link.desktopState?.liked ?? false }
         guard let id = audio.currentTrack?.id else { return false }
         return downloads.isLiked(id)
+    }
+
+    var activeDisliked: Bool {
+        if isControllingPC { return link.desktopState?.disliked ?? false }
+        guard let id = audio.currentTrack?.id else { return false }
+        return downloads.isDisliked(id)
     }
 
     var activeShuffle: Bool {
@@ -409,6 +442,18 @@ final class AppCoordinator: ObservableObject {
         } else {
             downloads.setLiked(track, liked: nextVal)
             Task { await YouTubeMusicService.shared.rateSong(videoId: track.id, liked: nextVal) }
+            reportPhoneStateToDesktop()
+        }
+    }
+
+    func toggleDislike() {
+        guard let track = activeTrack else { return }
+        let nextVal = !activeDisliked
+        if isControllingPC {
+            Task { try? await link.sendCommand("dislike", params: ["value": nextVal]) }
+        } else {
+            downloads.setDisliked(track, disliked: nextVal)
+            Task { await YouTubeMusicService.shared.dislikeSong(videoId: track.id, disliked: nextVal) }
             reportPhoneStateToDesktop()
         }
     }
@@ -548,8 +593,15 @@ final class AppCoordinator: ObservableObject {
         Task {
             await YouTubeMusicService.shared.saveSession(session)
             isSignedIn = true
-            showToast("Đã đăng nhập Google — đang tải thư viện...")
+            showToast("Đang đồng bộ tài khoản & Playlist...")
+            if let hydrated = await YouTubeMusicService.shared.hydrateSessionIfNeeded() {
+                accountName = hydrated.accountName
+                accountAvatarURL = hydrated.avatarURL.flatMap(URL.init(string:))
+            }
             await loadHomeAndLibrary()
+            if !libraryPlaylists.isEmpty {
+                showToast("Đã đồng bộ \(libraryPlaylists.count) playlist từ Google")
+            }
         }
     }
 
@@ -557,6 +609,8 @@ final class AppCoordinator: ObservableObject {
         Task {
             await YouTubeMusicService.shared.signOut()
             isSignedIn = false
+            accountName = nil
+            accountAvatarURL = nil
             libraryPlaylists = []
             showToast("Đã đăng xuất tài khoản Google")
             await loadHomeAndLibrary()

@@ -20,12 +20,14 @@ final class DownloadManager: ObservableObject {
     @Published private(set) var downloads: [OfflineTrackRecord] = []
     @Published private(set) var downloadingIds: Set<String> = []
     @Published private(set) var likedTracks: [Track] = []
+    @Published private(set) var dislikedIds: Set<String> = []
     @Published private(set) var historyTracks: [Track] = []
     @Published var batchProgressText: String?
 
     private let baseDir: URL
     private let indexURL: URL
     private let likedURL: URL
+    private let dislikedURL: URL
     private let historyURL: URL
 
     init() {
@@ -34,6 +36,7 @@ final class DownloadManager: ObservableObject {
         self.baseDir = appSupport.appendingPathComponent("AeriOffline", isDirectory: true)
         self.indexURL = baseDir.appendingPathComponent("downloads.json")
         self.likedURL = baseDir.appendingPathComponent("liked.json")
+        self.dislikedURL = baseDir.appendingPathComponent("disliked.json")
         self.historyURL = baseDir.appendingPathComponent("history.json")
 
         try? FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
@@ -173,10 +176,28 @@ final class DownloadManager: ObservableObject {
         if liked {
             likedTracks.removeAll { $0.id == track.id }
             likedTracks.insert(track, at: 0)
+            if dislikedIds.remove(track.id) != nil {
+                saveJSON(Array(dislikedIds), to: dislikedURL)
+            }
         } else {
             likedTracks.removeAll { $0.id == track.id }
         }
         saveJSON(likedTracks, to: likedURL)
+    }
+
+    func isDisliked(_ trackId: String) -> Bool {
+        dislikedIds.contains(trackId)
+    }
+
+    func setDisliked(_ track: Track, disliked: Bool) {
+        if disliked {
+            dislikedIds.insert(track.id)
+            likedTracks.removeAll { $0.id == track.id }
+            saveJSON(likedTracks, to: likedURL)
+        } else {
+            dislikedIds.remove(track.id)
+        }
+        saveJSON(Array(dislikedIds), to: dislikedURL)
     }
 
     func recordHistory(_ track: Track) {
@@ -198,6 +219,10 @@ final class DownloadManager: ObservableObject {
         if let data = try? Data(contentsOf: likedURL),
            let decoded = try? JSONDecoder().decode([Track].self, from: data) {
             self.likedTracks = decoded
+        }
+        if let data = try? Data(contentsOf: dislikedURL),
+           let decoded = try? JSONDecoder().decode([String].self, from: data) {
+            self.dislikedIds = Set(decoded)
         }
         if let data = try? Data(contentsOf: historyURL),
            let decoded = try? JSONDecoder().decode([Track].self, from: data) {

@@ -108,18 +108,74 @@ struct PlaylistDetail: Sendable {
     let tracks: [Track]
 }
 
-// MARK: - Lyrics
+// MARK: - Lyrics (Word-Synced & Line-Synced Karaoke)
+
+struct LyricWord: Codable, Hashable, Sendable {
+    let startMs: Int
+    let endMs: Int
+    let text: String
+}
 
 struct LyricLine: Codable, Identifiable, Hashable, Sendable {
     var id: Int { timeMs }
     let timeMs: Int
+    let endMs: Int
     let text: String
+    let words: [LyricWord]
+    let isInstrumental: Bool
+
+    init(
+        timeMs: Int,
+        endMs: Int = 0,
+        text: String,
+        words: [LyricWord] = [],
+        isInstrumental: Bool = false
+    ) {
+        self.timeMs = timeMs
+        self.endMs = endMs
+        self.text = text
+        self.words = words
+        self.isInstrumental = isInstrumental
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case timeMs, endMs, text, words, isInstrumental
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.timeMs = try c.decode(Int.self, forKey: .timeMs)
+        self.endMs = try c.decodeIfPresent(Int.self, forKey: .endMs) ?? 0
+        self.text = try c.decode(String.self, forKey: .text)
+        self.words = try c.decodeIfPresent([LyricWord].self, forKey: .words) ?? []
+        self.isInstrumental = try c.decodeIfPresent(Bool.self, forKey: .isInstrumental) ?? false
+    }
 }
 
 struct LyricsPayload: Codable, Hashable, Sendable {
     let synced: [LyricLine]
     let plain: String?
     let source: String
+    let isWordSynced: Bool
+
+    init(synced: [LyricLine], plain: String?, source: String, isWordSynced: Bool = false) {
+        self.synced = synced
+        self.plain = plain
+        self.source = source
+        self.isWordSynced = isWordSynced
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case synced, plain, source, isWordSynced
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.synced = try c.decode([LyricLine].self, forKey: .synced)
+        self.plain = try c.decodeIfPresent(String.self, forKey: .plain)
+        self.source = try c.decode(String.self, forKey: .source)
+        self.isWordSynced = try c.decodeIfPresent(Bool.self, forKey: .isWordSynced) ?? false
+    }
 }
 
 // MARK: - Playback & Device State

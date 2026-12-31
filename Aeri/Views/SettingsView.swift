@@ -3,37 +3,73 @@ import SwiftUI
 struct SettingsView: View {
     @EnvironmentObject private var coordinator: AppCoordinator
 
+    private var theme: AeriTheme { coordinator.themeManager.theme }
+
     var body: some View {
         Form {
-            // 1. Account (Google / YouTube Music)
+            // 1. Account (Google / YouTube Music with Real Avatar & Sync Button)
             Section("Tài khoản YouTube Music") {
                 if coordinator.isSignedIn {
-                    HStack {
-                        Label("Đã đăng nhập Google", systemImage: "checkmark.seal.fill")
-                            .foregroundStyle(.green)
-                        Spacer()
-                        Button("Đăng xuất", role: .destructive) {
-                            coordinator.signOutGoogle()
+                    HStack(spacing: 12) {
+                        if let avatar = coordinator.accountAvatarURL {
+                            AsyncImage(url: avatar) { phase in
+                                if case .success(let img) = phase {
+                                    img.resizable().scaledToFill()
+                                } else {
+                                    Image(systemName: "person.crop.circle.fill")
+                                        .font(.title2)
+                                        .foregroundStyle(.green)
+                                }
+                            }
+                            .frame(width: 38, height: 38)
+                            .clipShape(Circle())
+                        } else {
+                            Image(systemName: "checkmark.seal.fill")
+                                .font(.title2)
+                                .foregroundStyle(.green)
                         }
-                        .font(.subheadline)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(coordinator.accountName ?? "Đã đăng nhập Google")
+                                .font(AeriFont.semibold(15))
+                            Text("\(coordinator.libraryPlaylists.count) playlist đã đồng bộ")
+                                .font(AeriFont.regular(12))
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                    }
+
+                    Button {
+                        Task {
+                            coordinator.showToast("Đang đồng bộ lại Playlist từ Google...")
+                            _ = await YouTubeMusicService.shared.hydrateSessionIfNeeded()
+                            await coordinator.loadHomeAndLibrary()
+                            coordinator.showToast("Đã đồng bộ \(coordinator.libraryPlaylists.count) playlist")
+                        }
+                    } label: {
+                        Label("Đồng bộ lại Playlist ngay", systemImage: "arrow.triangle.2.circlepath")
+                    }
+
+                    Button("Đăng xuất", role: .destructive) {
+                        coordinator.signOutGoogle()
                     }
                 } else {
                     Button {
                         coordinator.showGoogleSignIn = true
                     } label: {
-                        Label("Đăng nhập Google (đồng bộ Playlist & Liked)", systemImage: "person.crop.circle.badge.plus")
+                        Label("Đăng nhập Google (đồng bộ Playlist & Đã thích)", systemImage: "person.crop.circle.badge.plus")
                     }
                 }
             }
 
-            // 2. Aeri Link (Spotify Connect with PC)
-            Section("Aeri Link (Kết nối với PC)") {
+            // 2. Aeri Link (PC Sync)
+            Section("Aeri Link (Kết nối máy tính)") {
                 HStack {
                     Label(
                         coordinator.link.isConnected
                             ? "Đã kết nối: \(coordinator.link.pairedDesktop?.desktopName ?? "PC")"
                             : (coordinator.link.pairedDesktop != nil ? "Đang chờ PC mở Aeri" : "Chưa ghép đôi"),
-                        systemImage: coordinator.link.isConnected ? "desktopcomputer" : "wifi.exclamationmark"
+                        systemImage: coordinator.link.isConnected ? "desktopcomputer" : "wifi"
                     )
                     .foregroundStyle(coordinator.link.isConnected ? .green : .primary)
                     Spacer()
@@ -49,8 +85,8 @@ struct SettingsView: View {
                 }
             }
 
-            // 3. Appearance / Aeri Themes
-            Section("Giao diện & Chủ đề Aeri") {
+            // 3. Appearance & Aeri Effects (`features.webp`)
+            Section("Giao diện & Hiệu ứng Aeri") {
                 Picker("Chủ đề", selection: Binding(
                     get: { coordinator.themeManager.theme },
                     set: { coordinator.themeManager.theme = $0 }
@@ -59,10 +95,20 @@ struct SettingsView: View {
                         Text(t.displayName).tag(t)
                     }
                 }
+
+                Toggle("Nền ảnh bìa chuyển động (Kawarp)", isOn: Binding(
+                    get: { coordinator.themeManager.animatedBackdrop },
+                    set: { coordinator.themeManager.animatedBackdrop = $0 }
+                ))
+
+                Toggle("Làm mờ chiều sâu Lời bài hát", isOn: Binding(
+                    get: { coordinator.themeManager.lyricsBlurEnabled },
+                    set: { coordinator.themeManager.lyricsBlurEnabled = $0 }
+                ))
             }
 
             // 4. Offline Storage
-            Section("Bộ nhớ Offline trên iPhone") {
+            Section("Bộ nhớ Offline") {
                 HStack {
                     Text("Đã lưu")
                     Spacer()
@@ -77,7 +123,7 @@ struct SettingsView: View {
                 }
             }
 
-            // 5. Auto-Updates (GitHub Releases + SideStore/AltStore Feed)
+            // 5. Updates
             Section {
                 HStack {
                     Text("Phiên bản hiện tại")
@@ -86,40 +132,16 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
 
-                Toggle("Tự động kiểm tra cập nhật khi mở app", isOn: Binding(
+                Toggle("Tự động kiểm tra cập nhật", isOn: Binding(
                     get: { coordinator.updater.autoCheckEnabled },
                     set: { coordinator.updater.autoCheckEnabled = $0 }
                 ))
-
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("GitHub Repo cập nhật (owner/repo)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    TextField("vd: LongTran5/aeri-ios", text: Binding(
-                        get: { coordinator.updater.githubRepo },
-                        set: { coordinator.updater.githubRepo = $0 }
-                    ))
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                }
-
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("GitHub Token (chỉ cần nếu repo Private)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    SecureField("Để trống nếu repo Public", text: Binding(
-                        get: { coordinator.updater.githubToken },
-                        set: { coordinator.updater.githubToken = $0 }
-                    ))
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                }
 
                 Button {
                     Task { await coordinator.updater.checkForUpdates(silent: false) }
                 } label: {
                     HStack {
-                        Label("Kiểm tra bản cập nhật ngay", systemImage: "arrow.triangle.2.circlepath")
+                        Label("Kiểm tra bản cập nhật", systemImage: "arrow.triangle.2.circlepath")
                         Spacer()
                         if coordinator.updater.isChecking {
                             ProgressView()
@@ -131,7 +153,7 @@ struct SettingsView: View {
                     Button {
                         coordinator.updater.installUpdateNow()
                     } label: {
-                        Label("Cài bản mới \(update.tagName) qua SideStore / AltStore", systemImage: "arrow.down.app.fill")
+                        Label("Cài bản mới \(update.tagName)", systemImage: "arrow.down.app.fill")
                             .foregroundStyle(.green)
                     }
                 }
@@ -142,9 +164,7 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
             } header: {
-                Text("Cập nhật tự động")
-            } footer: {
-                Text("Khi đẩy bản mới lên GitHub Releases, Aeri sẽ hiện thông báo cập nhật ngay trong app và mở thẳng nguồn SideStore / AltStore để cập nhật 1 chạm mà không mất dữ liệu nhạc Offline.")
+                Text("Cập nhật")
             }
         }
         .navigationTitle("Cài đặt")

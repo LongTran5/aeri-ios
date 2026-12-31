@@ -38,12 +38,36 @@ final class AudioPlayerEngine: ObservableObject {
     private var pendingStartPosMs: Int64 = 0
     private var pendingAutoplay: Bool = false
     private var didApplyInitialSeek: Bool = false
+    private var anchorPositionMs: Int64 = 0
+    private var anchorDate: Date = Date()
     private var cachedArtworkImage: UIImage?
     private var cachedArtworkTrackId: String?
 
     var currentTrack: Track? {
         guard index >= 0, index < queue.count else { return nil }
         return queue[index]
+    }
+
+    /// Smooth 60fps/120fps interpolated playback clock for fluid Aeri karaoke lyrics & seek bar.
+    func interpolatedPositionMs(at now: Date = Date()) -> Int64 {
+        var pos = anchorPositionMs
+        if isPlaying && !isLoading {
+            let dt = now.timeIntervalSince(anchorDate)
+            if dt > 0 && dt < 2.0 {
+                pos += Int64(dt * 1000.0 * max(0.1, speed))
+            }
+        }
+        if durationMs > 0 {
+            pos = min(pos, durationMs)
+        }
+        return max(0, pos)
+    }
+
+    private func setAnchor(_ ms: Int64) {
+        let clamped = max(0, ms)
+        anchorPositionMs = clamped
+        anchorDate = Date()
+        positionMs = clamped
     }
 
     init() {
@@ -92,6 +116,14 @@ final class AudioPlayerEngine: ObservableObject {
                 self?.pause()
             }
         }
+
+        observers.foregroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            LocalHLSServer.shared.warmUp()
+        }
     }
 
     private func configureRemoteCommands() {
@@ -136,7 +168,7 @@ final class AudioPlayerEngine: ObservableObject {
                 guard let self else { return }
                 let sec = CMTimeGetSeconds(time)
                 if sec.isFinite && sec >= 0 {
-                    self.positionMs = Int64(sec * 1000)
+                    self.setAnchor(Int64(sec * 1000))
                 }
                 if let itemDur = self.player.currentItem?.duration {
                     let d = CMTimeGetSeconds(itemDur)
@@ -307,7 +339,7 @@ final class AudioPlayerEngine: ObservableObject {
         statusObserver = nil
         errorMessage = nil
         isLoading = true
-        positionMs = max(0, startPosMs)
+        setAnchor(max(0, startPosMs))
         durationMs = track.durationMs
         pendingStartPosMs = max(0, startPosMs)
         pendingAutoplay = autoplay
@@ -358,13 +390,21 @@ final class AudioPlayerEngine: ObservableObject {
                               let sidxData = try? await YouTubeMusicService.shared.fetchSidxData(for: resolved) {
                         let segments = DashSidxParser.parseSidx(data: sidxData, sidxEndOffset: indexRange.end)
                         if !segments.isEmpty {
-                            let m3u8 = DashSidxParser.buildHLSPlaylist(
-                                mediaURI: resolved.url.absoluteString,
+                            let trackId = track.id
+                            playableURL = try await LocalHLSServer.shared.registerOnlineDashStream(
+                                mediaURL: resolved.url,
+                                userAgent: resolved.userAgent,
                                 initOffset: initRange.start,
                                 initLength: initRange.length,
-                                segments: segments
+                                segments: segments,
+                                urlRefresher: {
+                                    let refreshed = try await YouTubeMusicService.shared.resolveAudioStream(
+                                        videoId: trackId,
+                                        forceRefresh: true
+                                    )
+                                    return (refreshed.url, refreshed.userAgent)
+                                }
                             )
-                            playableURL = try await LocalHLSServer.shared.registerOnlinePlaylist(m3u8: m3u8)
                         } else {
                             playableURL = resolved.url
                         }
@@ -467,6 +507,7 @@ final class AudioPlayerEngine: ObservableObject {
     }
 
     func pause() {
+        setAnchor(interpolatedPositionMs())
         player.pause()
         isPlaying = false
         updateNowPlayingInfo()
@@ -479,10 +520,11 @@ final class AudioPlayerEngine: ObservableObject {
 
     func seek(toMs ms: Int64) {
         let clamped = max(0, durationMs > 0 ? min(durationMs, ms) : ms)
-        positionMs = clamped
+        setAnchor(clamped)
         let target = CMTime(seconds: Double(clamped) / 1000.0, preferredTimescale: 600)
         player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
             Task { @MainActor [weak self] in
+                self?.setAnchor(clamped)
                 self?.updateNowPlayingInfo()
                 self?.onStateChanged?()
             }
@@ -619,11 +661,13 @@ private final class PlayerObserverBag {
     var endObserver: NSObjectProtocol?
     var interruptionObserver: NSObjectProtocol?
     var routeObserver: NSObjectProtocol?
+    var foregroundObserver: NSObjectProtocol?
 
     deinit {
         if let obs = timeObserver { player?.removeTimeObserver(obs) }
         if let obs = endObserver { NotificationCenter.default.removeObserver(obs) }
         if let obs = interruptionObserver { NotificationCenter.default.removeObserver(obs) }
         if let obs = routeObserver { NotificationCenter.default.removeObserver(obs) }
+        if let obs = foregroundObserver { NotificationCenter.default.removeObserver(obs) }
     }
 }

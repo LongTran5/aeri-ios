@@ -1,9 +1,21 @@
 import SwiftUI
 import UIKit
 
-/// Offline-first artwork loader safely bounded to its proposed container frame.
-/// Using `Color.clear.overlay(...)` guarantees that landscape or high-res thumbnails
-/// can NEVER expand or distort parent `ZStack`/`HStack` layouts on iPhone screens.
+/// Tactile Aeri button press animation (used across play/skip/action controls).
+struct AeriScaleButtonStyle: ButtonStyle {
+    let scale: CGFloat
+    init(scale: CGFloat = 0.90) { self.scale = scale }
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? scale : 1.0)
+            .opacity(configuration.isPressed ? 0.85 : 1.0)
+            .animation(.spring(response: 0.22, dampingFraction: 0.68), value: configuration.isPressed)
+    }
+}
+
+/// Offline-first artwork loader strictly bounded to its proposed container frame.
+/// `Color.clear.overlay(...).clipped()` guarantees zero horizontal layout overflow on any screen size.
 struct ArtworkView: View {
     let trackId: String?
     let remoteURL: URL?
@@ -52,18 +64,18 @@ struct ArtworkView: View {
     private var placeholder: some View {
         ZStack {
             LinearGradient(
-                colors: [Color.white.opacity(0.16), Color.white.opacity(0.05)],
+                colors: [Color.white.opacity(0.14), Color.white.opacity(0.05)],
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             )
             Image(systemName: "music.note")
                 .font(.system(size: 18, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.45))
+                .foregroundStyle(.white.opacity(0.4))
         }
     }
 }
 
-/// Spotify/Apple Music-style 3-bar active track indicator.
+/// Animated 3-bar equalizer badge for active playing tracks.
 struct NowPlayingBars: View {
     let isAnimating: Bool
     let color: Color
@@ -73,13 +85,13 @@ struct NowPlayingBars: View {
         HStack(alignment: .bottom, spacing: 2.5) {
             Capsule()
                 .fill(color)
-                .frame(width: 3, height: isAnimating ? (pulse ? 13 : 5) : 5)
+                .frame(width: 2.8, height: isAnimating ? (pulse ? 13 : 5) : 5)
             Capsule()
                 .fill(color)
-                .frame(width: 3, height: isAnimating ? (pulse ? 6 : 14) : 10)
+                .frame(width: 2.8, height: isAnimating ? (pulse ? 6 : 14) : 10)
             Capsule()
                 .fill(color)
-                .frame(width: 3, height: isAnimating ? (pulse ? 11 : 4) : 7)
+                .frame(width: 2.8, height: isAnimating ? (pulse ? 11 : 4) : 7)
         }
         .frame(height: 15, alignment: .bottom)
         .onAppear {
@@ -102,7 +114,101 @@ struct NowPlayingBars: View {
     }
 }
 
-/// Reusable Spotify/Apple Music-grade track row with offline checkmark, active glow, and context menu.
+/// Aeri signature Like (Heart) button with spring bounce, ring burst, and light haptic tap.
+struct AeriLikeButton: View {
+    let isLiked: Bool
+    let accent: Color
+    let size: CGFloat
+    let action: () -> Void
+
+    @State private var burstScale: CGFloat = 0.5
+    @State private var burstOpacity: Double = 0
+    @State private var popScale: CGFloat = 1.0
+
+    init(isLiked: Bool, accent: Color = Color(red: 1.0, green: 0.23, blue: 0.33), size: CGFloat = 21, action: @escaping () -> Void) {
+        self.isLiked = isLiked
+        self.accent = accent
+        self.size = size
+        self.action = action
+    }
+
+    var body: some View {
+        Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            let willLike = !isLiked
+            action()
+            if willLike {
+                burstScale = 0.55
+                burstOpacity = 0.75
+                popScale = 1.32
+                withAnimation(.easeOut(duration: 0.42)) {
+                    burstScale = 1.85
+                    burstOpacity = 0
+                }
+                withAnimation(.spring(response: 0.34, dampingFraction: 0.48)) {
+                    popScale = 1.0
+                }
+            } else {
+                popScale = 0.82
+                withAnimation(.spring(response: 0.26, dampingFraction: 0.7)) {
+                    popScale = 1.0
+                }
+            }
+        } label: {
+            ZStack {
+                Circle()
+                    .stroke(accent, lineWidth: 2)
+                    .frame(width: size * 1.2, height: size * 1.2)
+                    .scaleEffect(burstScale)
+                    .opacity(burstOpacity)
+
+                Image(systemName: isLiked ? "heart.fill" : "heart")
+                    .font(.system(size: size, weight: .semibold))
+                    .foregroundStyle(isLiked ? accent : Color.white.opacity(0.75))
+                    .scaleEffect(popScale)
+            }
+            .frame(width: max(36, size + 16), height: max(36, size + 16))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// Aeri signature Dislike (Thumbs Down) button with tilt bounce and haptic tap.
+struct AeriDislikeButton: View {
+    let isDisliked: Bool
+    let size: CGFloat
+    let action: () -> Void
+
+    @State private var tilt: Double = 0
+
+    init(isDisliked: Bool, size: CGFloat = 19, action: @escaping () -> Void) {
+        self.isDisliked = isDisliked
+        self.size = size
+        self.action = action
+    }
+
+    var body: some View {
+        Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            action()
+            tilt = -20
+            withAnimation(.spring(response: 0.32, dampingFraction: 0.5)) {
+                tilt = 0
+            }
+        } label: {
+            Image(systemName: isDisliked ? "hand.thumbsdown.fill" : "hand.thumbsdown")
+                .font(.system(size: size, weight: .semibold))
+                .foregroundStyle(isDisliked ? Color.white : Color.white.opacity(0.62))
+                .rotationEffect(.degrees(tilt))
+                .frame(width: max(36, size + 16), height: max(36, size + 16))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// Clean Aeri track row (matching Aeri Desktop & Mobile proportions & typography).
 struct TrackRowView: View {
     @EnvironmentObject private var coordinator: AppCoordinator
     let track: Track
@@ -112,47 +218,48 @@ struct TrackRowView: View {
     private var theme: AeriTheme { coordinator.themeManager.theme }
     private var isDownloaded: Bool { coordinator.downloads.isDownloaded(track.id) }
     private var isDownloading: Bool { coordinator.downloads.downloadingIds.contains(track.id) }
+    private var isDisliked: Bool { coordinator.downloads.isDisliked(track.id) }
 
     var body: some View {
         HStack(spacing: 12) {
             ZStack {
-                ArtworkView(track: track, cornerRadius: 8)
-                    .frame(width: 52, height: 52)
+                ArtworkView(track: track, cornerRadius: 7)
+                    .frame(width: 50, height: 50)
 
                 if isActive {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color.black.opacity(0.45))
-                        .frame(width: 52, height: 52)
-                    NowPlayingBars(isAnimating: coordinator.activeIsPlaying, color: theme.accent)
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(Color.black.opacity(0.48))
+                        .frame(width: 50, height: 50)
+                    NowPlayingBars(isAnimating: coordinator.activeIsPlaying, color: .white)
                 }
             }
 
             VStack(alignment: .leading, spacing: 3) {
                 Text(track.title)
-                    .font(.system(size: 15.5, weight: isActive ? .bold : .semibold))
+                    .font(isActive ? AeriFont.semibold(15) : AeriFont.medium(15))
                     .foregroundStyle(isActive ? theme.accent : theme.primaryText)
                     .lineLimit(1)
 
                 HStack(spacing: 5) {
                     if isDownloaded {
                         Image(systemName: "arrow.down.circle.fill")
-                            .font(.system(size: 11.5))
+                            .font(.system(size: 11))
                             .foregroundStyle(.green)
                     } else if isDownloading {
                         ProgressView()
-                            .scaleEffect(0.6)
+                            .scaleEffect(0.55)
                     }
                     if track.explicit {
                         Text("E")
-                            .font(.system(size: 9, weight: .black))
+                            .font(AeriFont.bold(8.5))
                             .foregroundStyle(theme.background)
                             .padding(.horizontal, 4)
                             .padding(.vertical, 1)
-                            .background(theme.secondaryText.opacity(0.8))
+                            .background(theme.faintText)
                             .clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
                     }
                     Text(track.artistLine)
-                        .font(.system(size: 13))
+                        .font(AeriFont.regular(13))
                         .foregroundStyle(theme.secondaryText)
                         .lineLimit(1)
                 }
@@ -162,8 +269,8 @@ struct TrackRowView: View {
 
             if let dur = track.duration, dur > 0 {
                 Text(TimeFormatter.format(ms: Int64(dur) * 1000))
-                    .font(.system(size: 12, weight: .medium).monospacedDigit())
-                    .foregroundStyle(theme.secondaryText.opacity(0.8))
+                    .font(AeriFont.mono(12))
+                    .foregroundStyle(theme.faintText)
             }
 
             Menu {
@@ -186,14 +293,14 @@ struct TrackRowView: View {
                     Button {
                         coordinator.addTrack(track, playNext: true, forcePC: true)
                     } label: {
-                        Label("Phát tiếp trên loa PC", systemImage: "desktopcomputer")
+                        Label("Phát tiếp trên máy tính", systemImage: "desktopcomputer")
                     }
                 }
                 Divider()
                 if isDownloaded {
                     Button(role: .destructive) {
                         coordinator.downloads.deleteDownload(trackId: track.id)
-                        coordinator.showToast("Đã xóa \"\(track.title)\" khỏi Offline")
+                        coordinator.showToast("Đã xóa khỏi Offline")
                     } label: {
                         Label("Xóa bản Offline", systemImage: "trash")
                     }
@@ -202,7 +309,7 @@ struct TrackRowView: View {
                         Task {
                             coordinator.showToast("Đang tải Offline \"\(track.title)\"...")
                             let ok = await coordinator.downloads.download(track)
-                            coordinator.showToast(ok ? "Đã lưu Offline \"\(track.title)\"" : "Tải thất bại")
+                            coordinator.showToast(ok ? "Đã lưu Offline" : "Tải thất bại")
                         }
                     } label: {
                         Label("Tải nghe Offline", systemImage: "arrow.down.circle")
@@ -215,28 +322,29 @@ struct TrackRowView: View {
                     coordinator.showToast(next ? "Đã thích" : "Đã bỏ thích")
                 } label: {
                     Label(
-                        coordinator.downloads.isLiked(track.id) ? "Bỏ thích" : "Thêm vào Đã thích",
+                        coordinator.downloads.isLiked(track.id) ? "Bỏ thích" : "Yêu thích",
                         systemImage: coordinator.downloads.isLiked(track.id) ? "heart.slash" : "heart"
                     )
                 }
             } label: {
                 Image(systemName: "ellipsis")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(theme.secondaryText)
-                    .frame(width: 34, height: 34)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(theme.faintText)
+                    .frame(width: 32, height: 34)
                     .contentShape(Rectangle())
             }
         }
+        .opacity(isDisliked ? 0.45 : 1.0)
         .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .background(isActive ? theme.accent.opacity(0.12) : Color.clear)
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .padding(.vertical, 6)
+        .background(isActive ? theme.cardBackground.opacity(0.85) : Color.clear)
+        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
         .contentShape(Rectangle())
         .onTapGesture(perform: onTap)
     }
 }
 
-/// Spotify-style compact 2-column quick access tile at the top of Home.
+/// Compact 2-column quick access tile at the top of Home.
 struct SpotifyQuickTile: View {
     @EnvironmentObject private var coordinator: AppCoordinator
     let title: String
@@ -262,32 +370,36 @@ struct SpotifyQuickTile: View {
         HStack(spacing: 10) {
             if let artworkURL {
                 ArtworkView(url: artworkURL, cornerRadius: 0)
-                    .frame(width: 54, height: 54)
+                    .frame(width: 52, height: 52)
             } else {
                 ZStack {
                     LinearGradient(colors: iconGradient, startPoint: .topLeading, endPoint: .bottomTrailing)
                     Image(systemName: systemIcon ?? "music.note")
-                        .font(.system(size: 20, weight: .bold))
+                        .font(.system(size: 18, weight: .bold))
                         .foregroundStyle(.white)
                 }
-                .frame(width: 54, height: 54)
+                .frame(width: 52, height: 52)
             }
 
             Text(title)
-                .font(.system(size: 13, weight: .bold))
+                .font(AeriFont.semibold(13))
                 .foregroundStyle(theme.primaryText)
                 .lineLimit(2)
                 .multilineTextAlignment(.leading)
 
             Spacer(minLength: 4)
         }
-        .frame(height: 54)
+        .frame(height: 52)
         .background(theme.cardBackground)
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .stroke(theme.hairline, lineWidth: 0.6)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
     }
 }
 
-/// Clean Apple Music / Spotify editorial artwork card for Grids & Horizontal Carousels.
+/// Clean borderless Aeri artwork card for horizontal carousels & grids (`aeri.json`: `card_radius: 8`).
 struct PlaylistCardView: View {
     @EnvironmentObject private var coordinator: AppCoordinator
     let playlist: PlaylistSummary
@@ -296,19 +408,19 @@ struct PlaylistCardView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
-            ArtworkView(url: playlist.artworkURL, cornerRadius: 12)
+            ArtworkView(url: playlist.artworkURL, cornerRadius: 10)
                 .aspectRatio(1, contentMode: .fit)
-                .shadow(color: .black.opacity(0.32), radius: 10, y: 5)
+                .shadow(color: .black.opacity(theme == .light ? 0.12 : 0.36), radius: 10, y: 5)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(playlist.title)
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(AeriFont.semibold(13.5))
                     .foregroundStyle(theme.primaryText)
                     .lineLimit(1)
 
                 if !playlist.subtitle.isEmpty {
                     Text(playlist.subtitle)
-                        .font(.system(size: 12))
+                        .font(AeriFont.regular(12))
                         .foregroundStyle(theme.secondaryText)
                         .lineLimit(1)
                 }
@@ -317,39 +429,78 @@ struct PlaylistCardView: View {
     }
 }
 
-/// Safe full-bleed blurred album-art ambient glow (Apple Music Now Playing style).
-/// Strictly bounded inside `GeometryReader` + `.clipped()` and used in `.background(...)`
-/// so it can NEVER stretch or clip foreground views on any iPhone screen size.
-struct AeriAmbientBackdrop: View {
+/// Animated Liquid Kawarp Backdrop inspired by Aeri Desktop (`aeri.json` + `CoverBackdrop.kt`).
+/// Extracts real palette colors from album art and drifts organically at 60fps while music plays.
+/// Strictly bounded inside `GeometryReader` + `.clipped()` so it NEVER stretches foreground layouts.
+struct KawarpBackdropView: View {
     let track: Track?
-    let fallbackTheme: AeriTheme
+    let palette: CoverPalette
+    let animate: Bool
+    let isMinimal: Bool
 
     var body: some View {
         GeometryReader { geo in
-            ZStack {
-                fallbackTheme.background
+            let w = geo.size.width
+            let h = geo.size.height
 
-                if let track {
-                    ArtworkView(track: track, cornerRadius: 0)
-                        .frame(width: geo.size.width * 1.45, height: geo.size.height * 1.45)
-                        .blur(radius: 75)
-                        .saturation(1.35)
-                        .opacity(fallbackTheme == .lightFrost ? 0.28 : 0.62)
-                        .position(x: geo.size.width * 0.5, y: geo.size.height * 0.34)
+            TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !animate || isMinimal)) { context in
+                let t = animate && !isMinimal ? context.date.timeIntervalSinceReferenceDate * 0.24 : 0.0
+
+                ZStack {
+                    Color(red: 0.047, green: 0.039, blue: 0.055)
+
+                    if !isMinimal {
+                        // Drifting liquid color orbs from the album cover's palette
+                        Circle()
+                            .fill(palette.primary.opacity(0.75))
+                            .frame(width: w * 1.15, height: w * 1.15)
+                            .blur(radius: 90)
+                            .offset(
+                                x: CGFloat(sin(t)) * w * 0.22 - w * 0.12,
+                                y: CGFloat(cos(t * 0.8)) * h * 0.14 - h * 0.22
+                            )
+
+                        Circle()
+                            .fill(palette.secondary.opacity(0.72))
+                            .frame(width: w * 1.05, height: w * 1.05)
+                            .blur(radius: 95)
+                            .offset(
+                                x: CGFloat(cos(t * 0.72)) * w * 0.26 + w * 0.18,
+                                y: CGFloat(sin(t * 0.63)) * h * 0.18 + h * 0.10
+                            )
+
+                        Circle()
+                            .fill(palette.deep.opacity(0.85))
+                            .frame(width: w * 1.1, height: w * 1.1)
+                            .blur(radius: 85)
+                            .offset(
+                                x: CGFloat(sin(t * 0.55 + 1.5)) * w * 0.18,
+                                y: h * 0.34
+                            )
+                    } else {
+                        // Minimal mode: calm subtle top tint fading straight into deep obsidian
+                        LinearGradient(
+                            colors: [palette.primary.opacity(0.32), Color(red: 0.055, green: 0.055, blue: 0.065)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    }
+
+                    // Smooth dark scrim so white typography & karaoke lyrics remain razor-legible
+                    LinearGradient(
+                        stops: [
+                            .init(color: Color.black.opacity(0.22), location: 0.0),
+                            .init(color: Color.black.opacity(0.38), location: 0.55),
+                            .init(color: Color.black.opacity(0.72), location: 1.0),
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
                 }
-
-                LinearGradient(
-                    stops: [
-                        .init(color: Color.black.opacity(fallbackTheme == .lightFrost ? 0.08 : 0.24), location: 0.0),
-                        .init(color: Color.black.opacity(fallbackTheme == .lightFrost ? 0.20 : 0.54), location: 0.58),
-                        .init(color: Color.black.opacity(fallbackTheme == .lightFrost ? 0.38 : 0.88), location: 1.0),
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
+                .animation(.easeInOut(duration: 1.0), value: palette)
+                .frame(width: w, height: h)
+                .clipped()
             }
-            .frame(width: geo.size.width, height: geo.size.height)
-            .clipped()
         }
         .ignoresSafeArea()
         .allowsHitTesting(false)

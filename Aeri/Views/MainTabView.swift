@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct MainTabView: View {
     @EnvironmentObject private var coordinator: AppCoordinator
@@ -42,39 +43,40 @@ struct MainTabView: View {
                 }
                 .tag(3)
             }
+            .tint(theme.primaryText)
 
-            // Floating Apple Music iOS 18 Mini Player perched cleanly above the iOS Tab Bar
+            // Floating Aeri Mini Player (60pt sleek capsule, swipe sideways to skip, ZERO "Aeri iPhone" badge!)
             if coordinator.activeTrack != nil || coordinator.link.isConnected {
-                MiniPlayerBar()
+                AeriMiniPlayerBar()
                     .padding(.horizontal, 10)
-                    .padding(.bottom, 55)
+                    .padding(.bottom, 56)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
-            // Top In-App Auto-Update Banner (like Aeri Desktop "Restart to update")
+            // Top In-App Update Banner
             if let update = coordinator.updater.availableUpdate {
                 VStack {
                     HStack(spacing: 12) {
                         Image(systemName: "arrow.down.app.fill")
                             .font(.title3)
-                            .foregroundStyle(theme.accent)
+                            .foregroundStyle(.white)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Bản vá Aeri \(update.tagName) đã sẵn sàng")
-                                .font(.system(size: 13.5, weight: .bold))
+                            Text("Aeri \(update.tagName) đã sẵn sàng")
+                                .font(AeriFont.semibold(13.5))
                                 .foregroundStyle(.white)
-                            Text("Nhấn để cập nhật đè — giữ nguyên nhạc & dữ liệu")
-                                .font(.caption)
-                                .foregroundStyle(.white.opacity(0.75))
+                            Text("Nhấn để xem chi tiết & cập nhật")
+                                .font(AeriFont.regular(11.5))
+                                .foregroundStyle(.white.opacity(0.72))
                         }
                         Spacer()
                         Button("Cập nhật") {
                             showUpdateSheet = true
                         }
-                        .font(.system(size: 12.5, weight: .bold))
+                        .font(AeriFont.semibold(12))
                         .padding(.horizontal, 12)
                         .padding(.vertical, 6)
-                        .background(theme.accent)
-                        .foregroundStyle(.white)
+                        .background(Color.white)
+                        .foregroundStyle(.black)
                         .clipShape(Capsule())
 
                         Button {
@@ -82,12 +84,12 @@ struct MainTabView: View {
                         } label: {
                             Image(systemName: "xmark")
                                 .font(.caption.bold())
-                                .foregroundStyle(.white.opacity(0.65))
+                                .foregroundStyle(.white.opacity(0.6))
                         }
                     }
                     .padding(12)
-                    .background(.ultraThinMaterial)
-                    .overlay(RoundedRectangle(cornerRadius: 16).stroke(theme.accent.opacity(0.45), lineWidth: 1))
+                    .background(Color(red: 0.14, green: 0.13, blue: 0.16).opacity(0.96))
+                    .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.white.opacity(0.12), lineWidth: 0.8))
                     .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                     .shadow(color: .black.opacity(0.45), radius: 14, y: 6)
                     .padding(.horizontal, 12)
@@ -97,20 +99,20 @@ struct MainTabView: View {
                 .transition(.move(edge: .top).combined(with: .opacity))
             }
 
-            // Toast Notification
+            // Clean Toast Notification
             if let toast = coordinator.toastMessage {
                 Text(toast)
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(AeriFont.medium(13))
                     .foregroundStyle(.white)
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 10)
-                    .background(Color.black.opacity(0.9))
-                    .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 1))
+                    .background(Color(red: 0.12, green: 0.11, blue: 0.14).opacity(0.96))
+                    .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 0.8))
                     .clipShape(Capsule())
-                    .shadow(color: .black.opacity(0.5), radius: 12, y: 6)
+                    .shadow(color: .black.opacity(0.5), radius: 14, y: 6)
                     .padding(.horizontal, 24)
-                    .padding(.bottom, 132)
+                    .padding(.bottom, 134)
                     .transition(.opacity.combined(with: .scale(scale: 0.94)))
                     .allowsHitTesting(false)
             }
@@ -141,8 +143,14 @@ struct MainTabView: View {
     }
 }
 
-private struct MiniPlayerBar: View {
+/// Authentic Aeri Mobile floating mini player (`MiniPlayer.kt` + `hero.webp`):
+/// - 60pt frosted dark capsule with 20pt corner radius & subtle hairline border
+/// - Swipe left/right to skip track with spring animation & haptic tick
+/// - Clean cover + title + artist (NO "Aeri iPhone" label!), Heart + Play/Pause controls
+/// - 2pt razor-thin progress bar inset along the bottom edge
+private struct AeriMiniPlayerBar: View {
     @EnvironmentObject private var coordinator: AppCoordinator
+    @State private var swipeX: CGFloat = 0
 
     private var theme: AeriTheme { coordinator.themeManager.theme }
     private var progress: Double {
@@ -157,102 +165,121 @@ private struct MiniPlayerBar: View {
                 if let track = coordinator.activeTrack {
                     ArtworkView(track: track, cornerRadius: 8)
                         .frame(width: 44, height: 44)
-                        .shadow(color: .black.opacity(0.3), radius: 5, y: 2)
+                        .shadow(color: .black.opacity(0.32), radius: 6, y: 2)
                 } else {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color.white.opacity(0.1))
+                        .fill(Color.white.opacity(0.08))
                         .frame(width: 44, height: 44)
-                        .overlay(Image(systemName: "music.note").foregroundStyle(.white.opacity(0.5)))
+                        .overlay(Image(systemName: "music.note").foregroundStyle(.white.opacity(0.45)))
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(coordinator.activeTrack?.title ?? "Aeri sẵn sàng phát")
-                        .font(.system(size: 14.5, weight: .bold))
+                    Text(coordinator.activeTrack?.title ?? "Chưa có bài hát")
+                        .font(AeriFont.semibold(14))
                         .foregroundStyle(theme.primaryText)
                         .lineLimit(1)
 
                     HStack(spacing: 5) {
-                        HStack(spacing: 3) {
-                            Image(systemName: coordinator.isControllingPC ? "desktopcomputer" : "iphone")
-                                .font(.system(size: 9, weight: .bold))
-                            Text(coordinator.activeDeviceDisplayName)
-                                .font(.system(size: 10.5, weight: .bold))
+                        if coordinator.isControllingPC {
+                            Image(systemName: "desktopcomputer")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(Color.green)
                         }
-                        .foregroundStyle(coordinator.isControllingPC ? Color.green : theme.accent)
-
-                        Text("•")
-                            .font(.system(size: 10))
-                            .foregroundStyle(theme.secondaryText.opacity(0.7))
-
-                        Text(coordinator.activeTrack?.artistLine ?? "Chọn bài hát")
-                            .font(.system(size: 12))
+                        Text(coordinator.activeTrack?.artistLine ?? "Chọn bài hát để phát")
+                            .font(AeriFont.regular(12.5))
                             .foregroundStyle(theme.secondaryText)
                             .lineLimit(1)
                     }
                 }
+                .offset(x: swipeX * 0.45)
 
                 Spacer(minLength: 4)
 
-                Button {
-                    coordinator.showDeviceSwitcher = true
-                } label: {
-                    Image(systemName: "hifispeaker.2.fill")
-                        .font(.system(size: 16))
-                        .foregroundStyle(coordinator.isControllingPC ? Color.green : theme.secondaryText)
-                        .frame(width: 32, height: 34)
+                if coordinator.activeTrack != nil {
+                    AeriLikeButton(
+                        isLiked: coordinator.activeLiked,
+                        accent: Color(red: 1.0, green: 0.24, blue: 0.34),
+                        size: 17
+                    ) {
+                        coordinator.toggleLike()
+                    }
                 }
 
                 Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     coordinator.togglePlayPause()
                 } label: {
                     Group {
                         if coordinator.activeIsLoading && !coordinator.activeIsPlaying {
                             ProgressView()
-                                .scaleEffect(0.8)
+                                .scaleEffect(0.75)
                                 .tint(theme.primaryText)
                         } else {
                             Image(systemName: coordinator.activeIsPlaying ? "pause.fill" : "play.fill")
-                                .font(.system(size: 20, weight: .bold))
+                                .font(.system(size: 19, weight: .bold))
                                 .foregroundStyle(theme.primaryText)
                         }
                     }
                     .frame(width: 36, height: 36)
                 }
-
-                Button {
-                    coordinator.nextTrack()
-                } label: {
-                    Image(systemName: "forward.fill")
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundStyle(theme.primaryText)
-                        .frame(width: 30, height: 34)
-                }
+                .buttonStyle(AeriScaleButtonStyle())
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
 
-            // Hairline progress bar tucked neatly along the bottom edge (Spotify/Apple Music style)
+            // 2pt razor-thin progress line inset cleanly (`MiniPlayer.kt`)
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
-                    Rectangle().fill(Color.white.opacity(0.08))
-                    Rectangle()
-                        .fill(coordinator.isControllingPC ? Color.green : theme.accent)
+                    Capsule().fill(theme.primaryText.opacity(0.08))
+                    Capsule()
+                        .fill(coordinator.isControllingPC ? Color.green : theme.primaryText.opacity(0.85))
                         .frame(width: geo.size.width * progress)
                 }
             }
-            .frame(height: 2.5)
+            .frame(height: 2)
+            .padding(.horizontal, 14)
+            .padding(.bottom, 3)
         }
-        .background(.ultraThinMaterial)
+        .background {
+            ZStack {
+                if theme == .light {
+                    Color.white.opacity(0.92)
+                } else {
+                    Color(red: 0.11, green: 0.10, blue: 0.13).opacity(0.92)
+                    coordinator.palette.currentPalette.primary.opacity(0.16)
+                }
+            }
+        }
         .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(coordinator.isControllingPC ? Color.green.opacity(0.45) : Color.white.opacity(0.14), lineWidth: 0.75)
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .stroke(coordinator.isControllingPC ? Color.green.opacity(0.4) : theme.hairline, lineWidth: 0.8)
         )
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .shadow(color: .black.opacity(0.42), radius: 16, y: 6)
+        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .shadow(color: .black.opacity(theme == .light ? 0.14 : 0.48), radius: 18, y: 8)
         .contentShape(Rectangle())
         .onTapGesture {
             coordinator.showNowPlaying = true
         }
+        .gesture(
+            DragGesture(minimumDistance: 16)
+                .onChanged { val in
+                    if abs(val.translation.width) > abs(val.translation.height) {
+                        swipeX = max(-90, min(90, val.translation.width * 0.65))
+                    }
+                }
+                .onEnded { val in
+                    if val.translation.width < -50 {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        coordinator.nextTrack()
+                    } else if val.translation.width > 50 {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        coordinator.previousTrack()
+                    }
+                    withAnimation(.spring(response: 0.34, dampingFraction: 0.72)) {
+                        swipeX = 0
+                    }
+                }
+        )
     }
 }
 
@@ -270,10 +297,10 @@ private struct UpdatePromptSheet: View {
                             .font(.largeTitle)
                             .foregroundStyle(coordinator.themeManager.theme.accent)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Bản vá mới \(update.tagName)")
-                                .font(.title3.bold())
+                            Text("Bản cập nhật \(update.tagName)")
+                                .font(AeriFont.bold(18))
                             Text("Phiên bản hiện tại: v\(coordinator.updater.currentVersion)")
-                                .font(.caption)
+                                .font(AeriFont.regular(12.5))
                                 .foregroundStyle(.secondary)
                         }
                     }
@@ -281,17 +308,17 @@ private struct UpdatePromptSheet: View {
                     Divider()
 
                     Text("Nội dung cập nhật")
-                        .font(.headline)
+                        .font(AeriFont.semibold(15))
                     Text(update.releaseNotes)
-                        .font(.subheadline)
+                        .font(AeriFont.regular(14))
                         .foregroundStyle(.secondary)
 
                     Button {
                         coordinator.updater.installUpdateNow()
                         dismiss()
                     } label: {
-                        Label("Cập nhật bản vá ngay (SideStore / AltStore)", systemImage: "arrow.down.circle.fill")
-                            .font(.headline)
+                        Label("Cập nhật (SideStore / AltStore / Tải IPA)", systemImage: "arrow.down.circle.fill")
+                            .font(AeriFont.semibold(15))
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 13)
                     }
