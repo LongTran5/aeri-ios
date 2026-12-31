@@ -88,7 +88,10 @@ final class ThemeManager: ObservableObject {
     static let shared = ThemeManager()
     private static let themeKey = "aeri_ios_theme_v2"
     private static let motionKey = "aeri_ios_kawarp_motion"
-    private static let blurKey = "aeri_ios_lyrics_blur"
+    private static let blurKey = "aeri_ios_lyrics_blur_v2"
+    private static let autoMixKey = "aeri_ios_automix_enabled"
+    private static let crossfadeKey = "aeri_ios_crossfade_seconds"
+    private static let normalizeKey = "aeri_ios_normalize_volume"
 
     @Published var theme: AeriTheme {
         didSet { UserDefaults.standard.set(theme.rawValue, forKey: Self.themeKey) }
@@ -98,14 +101,34 @@ final class ThemeManager: ObservableObject {
         didSet { UserDefaults.standard.set(animatedBackdrop, forKey: Self.motionKey) }
     }
 
+    /// OFF by default for crystal-clear Spotify/Apple Music readability.
     @Published var lyricsBlurEnabled: Bool {
         didSet { UserDefaults.standard.set(lyricsBlurEnabled, forKey: Self.blurKey) }
+    }
+
+    /// Spotify-style Smart AutoMix dual-deck equal-power crossfade between songs.
+    @Published var autoMixEnabled: Bool {
+        didSet { UserDefaults.standard.set(autoMixEnabled, forKey: Self.autoMixKey) }
+    }
+
+    /// Crossfade overlap length in seconds (3...12s).
+    @Published var crossfadeSeconds: Double {
+        didSet { UserDefaults.standard.set(crossfadeSeconds, forKey: Self.crossfadeKey) }
+    }
+
+    /// Loudness normalization (-14 LUFS target using YouTube loudnessDb metadata).
+    @Published var normalizeVolume: Bool {
+        didSet { UserDefaults.standard.set(normalizeVolume, forKey: Self.normalizeKey) }
     }
 
     init() {
         let saved = UserDefaults.standard.string(forKey: Self.themeKey)
         self.theme = saved.flatMap(AeriTheme.init(rawValue:)) ?? .aeri
         self.animatedBackdrop = UserDefaults.standard.object(forKey: Self.motionKey) as? Bool ?? true
-        self.lyricsBlurEnabled = UserDefaults.standard.object(forKey: Self.blurKey) as? Bool ?? true
+        self.lyricsBlurEnabled = UserDefaults.standard.object(forKey: Self.blurKey) as? Bool ?? false
+        self.autoMixEnabled = UserDefaults.standard.object(forKey: Self.autoMixKey) as? Bool ?? true
+        let savedFade = UserDefaults.standard.double(forKey: Self.crossfadeKey)
+        self.crossfadeSeconds = savedFade > 0 ? savedFade : 5.0
+        self.normalizeVolume = UserDefaults.standard.object(forKey: Self.normalizeKey) as? Bool ?? true
     }
 }

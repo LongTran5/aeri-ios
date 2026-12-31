@@ -97,6 +97,7 @@ struct ResolvedStream: Sendable {
     let indexRange: ByteRange?
     let contentLength: Int64?
     let durationMs: Int64?
+    let loudnessDb: Double?
     let isNativeHLS: Bool
 }
 
@@ -778,7 +779,12 @@ actor YouTubeMusicService {
                 return ((a["bitrate"] as? NSNumber)?.intValue ?? 0) > ((b["bitrate"] as? NSNumber)?.intValue ?? 0)
             }
 
+        let audioConfig = (json["playerConfig"] as? [String: Any])?["audioConfig"] as? [String: Any]
+        let perceptualLoudness = (audioConfig?["perceptualLoudnessDb"] as? NSNumber)?.doubleValue
+        let formatLoudnessOffset: Double? = perceptualLoudness.map { $0 - (-14.0) }
+
         if let best = mp4Audios.first, let rawUrl = best["url"] as? String, let streamUrl = URL(string: rawUrl) {
+            let loudness = (best["loudnessDb"] as? NSNumber)?.doubleValue ?? formatLoudnessOffset
             return ResolvedStream(
                 url: streamUrl,
                 userAgent: userAgent,
@@ -788,6 +794,7 @@ actor YouTubeMusicService {
                 indexRange: parseByteRange(best["indexRange"]),
                 contentLength: parseInt64(best["contentLength"]),
                 durationMs: parseInt64(best["approxDurationMs"]),
+                loudnessDb: loudness,
                 isNativeHLS: false
             )
         }
@@ -802,6 +809,7 @@ actor YouTubeMusicService {
                 indexRange: nil,
                 contentLength: nil,
                 durationMs: nil,
+                loudnessDb: formatLoudnessOffset,
                 isNativeHLS: true
             )
         }
@@ -861,7 +869,8 @@ actor YouTubeMusicService {
 
     private func extractRawThumbs(_ list: [[String: Any]]?) -> [Thumb] {
         (list ?? []).compactMap { t in
-            guard let url = t["url"] as? String else { return nil }
+            guard let rawUrl = t["url"] as? String, !rawUrl.isEmpty else { return nil }
+            let url = Track.normalizeImageURL(rawUrl)
             let w = (t["width"] as? NSNumber)?.intValue ?? 120
             let h = (t["height"] as? NSNumber)?.intValue ?? 120
             return Thumb(url: url, width: w, height: h)
@@ -870,10 +879,11 @@ actor YouTubeMusicService {
 
     private func extractThumbs(from node: [String: Any]?) -> [Thumb] {
         guard let node else { return [] }
-        let thumbContainer = node["thumbnail"] as? [String: Any]
-        let nested = (((thumbContainer?["musicThumbnailRenderer"] as? [String: Any])?["thumbnail"] as? [String: Any])?["thumbnails"] as? [[String: Any]])
-            ?? (thumbContainer?["thumbnails"] as? [[String: Any]])
-        return extractRawThumbs(nested)
+        let thumbContainer = (node["thumbnail"] as? [String: Any]) ?? (node["thumbnailRenderer"] as? [String: Any])
+        let fromMusic = (((thumbContainer?["musicThumbnailRenderer"] as? [String: Any])?["thumbnail"] as? [String: Any])?["thumbnails"] as? [[String: Any]])
+        let fromCropped = (((thumbContainer?["croppedSquareThumbnailRenderer"] as? [String: Any])?["thumbnail"] as? [String: Any])?["thumbnails"] as? [[String: Any]])
+        let fromDirect = thumbContainer?["thumbnails"] as? [[String: Any]]
+        return extractRawThumbs(fromMusic ?? fromCropped ?? fromDirect)
     }
 
     private func parseResponsiveItem(_ item: [String: Any], fallbackThumbs: [Thumb] = []) -> Track? {
@@ -966,8 +976,7 @@ actor YouTubeMusicService {
         if browseId == "FEmusic_new_playlist" { return nil }
         let title = runsText(r["title"]) ?? "Playlist"
         let subtitle = runsText(r["subtitle"]) ?? ""
-        let cover = extractThumbs(from: ["thumbnail": r["thumbnailRenderer"] as Any]).max(by: { $0.width < $1.width })?.url
-            ?? extractRawThumbs((((r["thumbnailRenderer"] as? [String: Any])?["musicThumbnailRenderer"] as? [String: Any])?["thumbnail"] as? [String: Any])?["thumbnails"] as? [[String: Any]]).max(by: { $0.width < $1.width })?.url
+        let cover = extractThumbs(from: r).max(by: { $0.width < $1.width })?.url
         return PlaylistSummary(
             id: browseId,
             title: title,

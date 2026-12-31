@@ -85,8 +85,41 @@ struct SettingsView: View {
                 }
             }
 
-            // 3. Appearance & Aeri Effects (`features.webp`)
-            Section("Giao diện & Hiệu ứng Aeri") {
+            // 3. Spotify-style Smart AutoMix & Volume Leveling
+            Section {
+                Toggle("AutoMix — Trộn chuyển bài mượt", isOn: Binding(
+                    get: { coordinator.themeManager.autoMixEnabled },
+                    set: { coordinator.themeManager.autoMixEnabled = $0 }
+                ))
+
+                if coordinator.themeManager.autoMixEnabled {
+                    Picker("Thời gian chuyển tiếp", selection: Binding(
+                        get: { coordinator.themeManager.crossfadeSeconds },
+                        set: { coordinator.themeManager.crossfadeSeconds = $0 }
+                    )) {
+                        Text("3 giây").tag(3.0)
+                        Text("5 giây (Khuyên dùng)").tag(5.0)
+                        Text("8 giây").tag(8.0)
+                        Text("10 giây").tag(10.0)
+                        Text("12 giây").tag(12.0)
+                    }
+                }
+
+                Toggle("Cân bằng âm lượng giữa các bài", isOn: Binding(
+                    get: { coordinator.themeManager.normalizeVolume },
+                    set: {
+                        coordinator.themeManager.normalizeVolume = $0
+                        coordinator.audio.refreshLoudnessGain()
+                    }
+                ))
+            } header: {
+                Text("Chuyển bài AutoMix & Âm lượng")
+            } footer: {
+                Text("Tự động tải trước bài kế tiếp, cân bằng âm lượng chuẩn -14 LUFS (giống Spotify) và hòa âm mượt giữa cuối bài cũ với đầu bài mới.")
+            }
+
+            // 4. Appearance & Aeri Effects
+            Section {
                 Picker("Chủ đề", selection: Binding(
                     get: { coordinator.themeManager.theme },
                     set: { coordinator.themeManager.theme = $0 }
@@ -96,15 +129,19 @@ struct SettingsView: View {
                     }
                 }
 
-                Toggle("Nền ảnh bìa chuyển động (Kawarp)", isOn: Binding(
+                Toggle("Nền chuyển động theo màu ảnh bìa", isOn: Binding(
                     get: { coordinator.themeManager.animatedBackdrop },
                     set: { coordinator.themeManager.animatedBackdrop = $0 }
                 ))
 
-                Toggle("Làm mờ chiều sâu Lời bài hát", isOn: Binding(
+                Toggle("Làm mờ câu hát chưa đến lượt", isOn: Binding(
                     get: { coordinator.themeManager.lyricsBlurEnabled },
                     set: { coordinator.themeManager.lyricsBlurEnabled = $0 }
                 ))
+            } header: {
+                Text("Giao diện & Hiệu ứng")
+            } footer: {
+                Text("• Nền chuyển động: màu nền màn hình phát nhạc sẽ trôi nhẹ theo tông màu ảnh bìa (tắt để dùng nền tĩnh).\n• Làm mờ câu hát: mặc định tắt để toàn bộ lời sắc nét dễ đọc; bật nếu muốn làm mờ nhẹ các dòng trước/sau câu đang hát.")
             }
 
             // 4. Offline Storage

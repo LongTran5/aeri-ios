@@ -7,25 +7,27 @@ actor LyricsService {
 
     private var cache: [String: LyricsPayload] = [:]
 
-    func fetchLyrics(for track: Track) async -> LyricsPayload? {
-        if let cached = cache[track.id] { return cached }
+    func fetchLyrics(for track: Track, knownDurationSec: Int? = nil) async -> LyricsPayload? {
+        let effectiveDurSec = (knownDurationSec ?? 0) > 0 ? knownDurationSec : track.duration
+        let cacheKey = "\(track.id)::\(effectiveDurSec ?? 0)"
+        if let cached = cache[cacheKey] { return cached }
 
         let cleanTitle = stripTitleNoise(track.title)
         let primaryArtist = stripArtistNoise(track.artistLine)
-        let songMs = Int(track.durationMs > 0 ? track.durationMs : 240_000)
+        let songMs = (effectiveDurSec ?? 0) > 0 ? (effectiveDurSec! * 1000) : 240_000
 
-        // 1. Unison public community lyrics (often syllable / word-synced TTML!)
-        if let unison = await fetchUnison(videoId: track.id, title: cleanTitle, artist: primaryArtist, durationSec: track.duration ?? 0, songMs: songMs),
+        // 1. Unison public community lyrics (true syllable / word-synced TTML)
+        if let unison = await fetchUnison(videoId: track.id, title: cleanTitle, artist: primaryArtist, durationSec: effectiveDurSec ?? 0, songMs: songMs),
            !unison.synced.isEmpty {
-            cache[track.id] = unison
+            cache[cacheKey] = unison
             return unison
         }
 
-        // 2. LRCLib (multi-query smart Vietnamese/global search + duration proximity match)
+        // 2. LRCLib (strict artist + duration proximity matching so covers/live edits never mis-sync)
         var fallbackPlain: LyricsPayload? = nil
-        if let lrc = await fetchLRCLib(title: cleanTitle, artist: primaryArtist, durationSec: track.duration, songMs: songMs) {
+        if let lrc = await fetchLRCLib(title: cleanTitle, artist: primaryArtist, durationSec: effectiveDurSec, songMs: songMs) {
             if !lrc.synced.isEmpty {
-                cache[track.id] = lrc
+                cache[cacheKey] = lrc
                 return lrc
             }
             fallbackPlain = lrc
@@ -36,7 +38,7 @@ actor LyricsService {
             if !ytm.synced.isEmpty {
                 let normalized = finalizeLines(ytm.synced, songMs: songMs)
                 let payload = LyricsPayload(synced: normalized, plain: ytm.plain, source: "YouTube Music", isWordSynced: false)
-                cache[track.id] = payload
+                cache[cacheKey] = payload
                 return payload
             }
             if fallbackPlain == nil, let plain = ytm.plain, !plain.isEmpty {
@@ -45,7 +47,7 @@ actor LyricsService {
         }
 
         if let fallbackPlain {
-            cache[track.id] = fallbackPlain
+            cache[cacheKey] = fallbackPlain
         }
         return fallbackPlain
     }
@@ -126,7 +128,7 @@ actor LyricsService {
             var comps = URLComponents(string: "https://lrclib.net/api/search")
             comps?.queryItems = qItems
             guard let url = comps?.url else { continue }
-            if let hit = await requestLRCLibSearch(url: url, expectedDurationSec: durationSec, songMs: songMs) {
+            if let hit = await requestLRCLibSearch(url: url, expectedArtist: artist, expectedDurationSec: durationSec, songMs: songMs) {
                 if !hit.synced.isEmpty { return hit }
                 if bestPlain == nil { bestPlain = hit }
             }
@@ -136,7 +138,7 @@ actor LyricsService {
 
     private func requestLRCLibOne(url: URL, songMs: Int) async -> LyricsPayload? {
         var req = URLRequest(url: url)
-        req.setValue("AeriIOS/1.1 (https://github.com/grapedjuice/aeri)", forHTTPHeaderField: "User-Agent")
+        req.setValue("AeriIOS/1.2 (https://github.com/grapedjuice/aeri)", forHTTPHeaderField: "User-Agent")
         req.timeoutInterval = 8
         guard let (data, resp) = try? await URLSession.shared.data(for: req),
               let http = resp as? HTTPURLResponse, http.statusCode == 200,
@@ -146,9 +148,16 @@ actor LyricsService {
         return decodeLrcJson(json, songMs: songMs)
     }
 
-    private func requestLRCLibSearch(url: URL, expectedDurationSec: Int?, songMs: Int) async -> LyricsPayload? {
+    private func foldForCompare(_ s: String) -> String {
+        s.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+            .replacingOccurrences(of: "đ", with: "d")
+            .replacingOccurrences(of: "[^a-z0-9 ]", with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func requestLRCLibSearch(url: URL, expectedArtist: String, expectedDurationSec: Int?, songMs: Int) async -> LyricsPayload? {
         var req = URLRequest(url: url)
-        req.setValue("AeriIOS/1.1 (https://github.com/grapedjuice/aeri)", forHTTPHeaderField: "User-Agent")
+        req.setValue("AeriIOS/1.2 (https://github.com/grapedjuice/aeri)", forHTTPHeaderField: "User-Agent")
         req.timeoutInterval = 8
         guard let (data, resp) = try? await URLSession.shared.data(for: req),
               let http = resp as? HTTPURLResponse, http.statusCode == 200,
@@ -157,22 +166,28 @@ actor LyricsService {
             return nil
         }
 
+        let wantArtist = foldForCompare(expectedArtist)
         let syncedHits = list.filter { ($0["syncedLyrics"] as? String)?.isEmpty == false }
         if !syncedHits.isEmpty {
-            if let expected = expectedDurationSec, expected > 0 {
-                let sorted = syncedHits.sorted { a, b in
-                    let da = abs(((a["duration"] as? NSNumber)?.doubleValue ?? 0) - Double(expected))
-                    let db = abs(((b["duration"] as? NSNumber)?.doubleValue ?? 0) - Double(expected))
-                    return da < db
+            let scored: [([String: Any], Double, Double)] = syncedHits.map { item in
+                let durDiff: Double
+                if let expected = expectedDurationSec, expected > 0 {
+                    let candDur = (item["duration"] as? NSNumber)?.doubleValue ?? 0
+                    durDiff = candDur > 0 ? abs(candDur - Double(expected)) : 20.0
+                } else {
+                    durDiff = 0.0
                 }
-                if let best = sorted.first {
-                    let diff = abs(((best["duration"] as? NSNumber)?.doubleValue ?? Double(expected)) - Double(expected))
-                    if diff <= 12.0 {
-                        return decodeLrcJson(best, songMs: songMs)
-                    }
+                let candArtist = foldForCompare((item["artistName"] as? String) ?? "")
+                let artistBonus: Double = (!wantArtist.isEmpty && (candArtist.contains(wantArtist) || wantArtist.contains(candArtist))) ? 0.0 : 12.0
+                return (item, durDiff + artistBonus, durDiff)
+            }.sorted { $0.1 < $1.1 }
+
+            if let best = scored.first {
+                // Reject synced hits whose duration differs wildly (> 10s) to avoid mismatched live/MV timing
+                if expectedDurationSec == nil || expectedDurationSec == 0 || best.2 <= 10.0 {
+                    return decodeLrcJson(best.0, songMs: songMs)
                 }
             }
-            return decodeLrcJson(syncedHits[0], songMs: songMs)
         }
         return decodeLrcJson(list[0], songMs: songMs)
     }

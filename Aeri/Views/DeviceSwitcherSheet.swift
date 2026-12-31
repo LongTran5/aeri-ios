@@ -28,7 +28,10 @@ struct DeviceSwitcherSheet: View {
                         isActive: !coordinator.isControllingPC,
                         actionTitle: coordinator.isControllingPC ? "Chuyển sang" : "Đang phát"
                     ) {
-                        Task { await coordinator.switchToPhone() }
+                        Task {
+                            await coordinator.switchToPhone()
+                            dismiss()
+                        }
                     }
 
                     // 2. Paired PC Card
@@ -47,7 +50,10 @@ struct DeviceSwitcherSheet: View {
                                 : "Thử lại"
                         ) {
                             if coordinator.link.isConnected {
-                                Task { await coordinator.switchToPC(controlOnly: false) }
+                                Task {
+                                    await coordinator.switchToPC(controlOnly: false)
+                                    dismiss()
+                                }
                             } else {
                                 coordinator.link.reconnectNow()
                             }
@@ -55,7 +61,10 @@ struct DeviceSwitcherSheet: View {
 
                         if coordinator.link.isConnected && !coordinator.isControllingPC && coordinator.audio.currentTrack != nil {
                             Button {
-                                Task { await coordinator.switchToPC(controlOnly: true) }
+                                Task {
+                                    await coordinator.switchToPC(controlOnly: true)
+                                    dismiss()
+                                }
                             } label: {
                                 Text("Chỉ điều khiển bài PC đang phát (không chuyển hàng đợi)")
                                     .font(.subheadline.weight(.semibold))

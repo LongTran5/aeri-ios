@@ -150,7 +150,7 @@ jobs:
           else
             gh release create "$TAG" "$IPA" \
               --title "Aeri iOS ${TAG}" \
-              --notes "Aeri iOS ${TAG} (True Aeri Edition): Tái tạo giao diện & hiệu ứng theo đúng Aeri Desktop/Mobile với font Inter tiếng Việt đầy đủ, nền Kawarp chuyển động mượt, Karaoke Lyrics chạy 60fps từng chữ + làm mờ chiều sâu (Unison + LRCLib + YouTube Music), nút Like/Dislike có hiệu ứng, vuốt ảnh bìa/mini player để chuyển bài, bộ proxy phát nhạc chống khựng/lỗi kết nối máy chủ, và sửa triệt để đồng bộ Playlist tài khoản Google."
+              --notes "Aeri iOS ${TAG}: Thêm tính năng AutoMix chuyển bài mượt + cân bằng âm lượng -14 LUFS giống Spotify, sửa nút Đổi thiết bị phát mở ngay trong màn hình đang nghe nhạc, sửa lỗi mất ảnh bìa Playlist (Sleep from Spotify, MCK...), và làm lại Lời bài hát mượt sắc nét (tắt blur mặc định, hết lỗi nhảy phóng to/thu nhỏ, khớp nhịp + nút chỉnh lệch ±0.5s)."
           fi
 
           python3 scripts/update-feed.py "$VER" "$DATE" "$DL_URL" "$SIZE" "$ICON_URL"

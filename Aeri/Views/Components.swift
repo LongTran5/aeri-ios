@@ -14,51 +14,113 @@ struct AeriScaleButtonStyle: ButtonStyle {
     }
 }
 
+/// Shared in-memory artwork cache with automatic fallback URL support so signed YouTube Music
+/// playlist collages & song covers load reliably without flashing or blank thumbnails.
+final class ArtworkImageCache: @unchecked Sendable {
+    static let shared = ArtworkImageCache()
+    private let cache = NSCache<NSString, UIImage>()
+
+    private init() {
+        cache.countLimit = 180
+        cache.totalCostLimit = 64 * 1024 * 1024
+    }
+
+    func image(for key: String) -> UIImage? {
+        cache.object(forKey: key as NSString)
+    }
+
+    func store(_ img: UIImage, for key: String) {
+        let cost = Int(img.size.width * img.size.height * 4)
+        cache.setObject(img, forKey: key as NSString, cost: cost)
+    }
+
+    func load(primary: URL?, fallback: URL?) async -> UIImage? {
+        let candidates = [primary, fallback].compactMap { $0 }
+        var seen = Set<String>()
+        for url in candidates {
+            let key = url.absoluteString
+            if !seen.insert(key).inserted { continue }
+            if let hit = image(for: key) { return hit }
+
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 12
+            req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+            if let (data, resp) = try? await URLSession.shared.data(for: req),
+               let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+               let img = UIImage(data: data) {
+                store(img, for: key)
+                return img
+            }
+        }
+        return nil
+    }
+}
+
 /// Offline-first artwork loader strictly bounded to its proposed container frame.
-/// `Color.clear.overlay(...).clipped()` guarantees zero horizontal layout overflow on any screen size.
+/// Supports local offline artwork, fast RAM cache, and automatic fallback URL for playlist covers.
 struct ArtworkView: View {
     let trackId: String?
     let remoteURL: URL?
+    let fallbackURL: URL?
     let cornerRadius: CGFloat
+
+    @State private var loadedImage: UIImage?
+    @State private var loadedKey: String = ""
 
     init(track: Track, cornerRadius: CGFloat = 10) {
         self.trackId = track.id
         self.remoteURL = track.bestArtworkURL
+        self.fallbackURL = track.rawArtworkURL
         self.cornerRadius = cornerRadius
     }
 
     init(url: URL?, cornerRadius: CGFloat = 12) {
         self.trackId = nil
         self.remoteURL = url
+        self.fallbackURL = nil
         self.cornerRadius = cornerRadius
+    }
+
+    private var requestKey: String {
+        "\(trackId ?? "")|\(remoteURL?.absoluteString ?? "")|\(fallbackURL?.absoluteString ?? "")"
+    }
+
+    private var immediateImage: UIImage? {
+        if let trackId,
+           let localURL = DownloadManager.shared.localArtworkURL(for: trackId),
+           let img = UIImage(contentsOfFile: localURL.path) {
+            return img
+        }
+        if let key = remoteURL?.absoluteString, let cached = ArtworkImageCache.shared.image(for: key) {
+            return cached
+        }
+        if let key = fallbackURL?.absoluteString, let cached = ArtworkImageCache.shared.image(for: key) {
+            return cached
+        }
+        return loadedKey == requestKey ? loadedImage : nil
     }
 
     var body: some View {
         Color.clear
             .overlay {
-                if let trackId,
-                   let localURL = DownloadManager.shared.localArtworkURL(for: trackId),
-                   let img = UIImage(contentsOfFile: localURL.path) {
+                if let img = immediateImage {
                     Image(uiImage: img)
                         .resizable()
                         .scaledToFill()
-                } else if let remoteURL {
-                    AsyncImage(url: remoteURL) { phase in
-                        switch phase {
-                        case .success(let image):
-                            image
-                                .resizable()
-                                .scaledToFill()
-                        default:
-                            placeholder
-                        }
-                    }
                 } else {
                     placeholder
                 }
             }
             .clipped()
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .task(id: requestKey) {
+                guard immediateImage == nil else { return }
+                let img = await ArtworkImageCache.shared.load(primary: remoteURL, fallback: fallbackURL)
+                if let img {
+                    loadedKey = requestKey
+                    loadedImage = img
+                }
+            }
     }
 
     private var placeholder: some View {

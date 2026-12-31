@@ -25,6 +25,7 @@ struct NowPlayingView: View {
     @State private var volumeDraft: Double = 1.0
     @State private var dismissDragY: CGFloat = 0
     @State private var coverDragX: CGFloat = 0
+    @State private var showDeviceSheet: Bool = false
 
     private var theme: AeriTheme { coordinator.themeManager.theme }
 
@@ -105,6 +106,12 @@ struct NowPlayingView: View {
         .onChange(of: coordinator.activeVolume) { _, newVal in
             volumeDraft = newVal
         }
+        .sheet(isPresented: $showDeviceSheet) {
+            DeviceSwitcherSheet()
+                .environmentObject(coordinator)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
     }
 
     // MARK: - Top Header Bar
@@ -132,6 +139,20 @@ struct NowPlayingView: View {
                     .font(AeriFont.semibold(14))
                     .foregroundStyle(.white.opacity(0.85))
                     .transition(.opacity)
+            } else if coordinator.audio.isMixingTransition {
+                HStack(spacing: 5) {
+                    Image(systemName: "waveform.path.ecg")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(Color.green)
+                    Text("AutoMix")
+                        .font(AeriFont.semibold(12))
+                        .foregroundStyle(.white.opacity(0.88))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Color.white.opacity(0.10))
+                .clipShape(Capsule())
+                .transition(.opacity.combined(with: .scale(scale: 0.92)))
             } else if coordinator.isControllingPC {
                 HStack(spacing: 5) {
                     Circle().fill(Color.green).frame(width: 6, height: 6)
@@ -191,7 +212,7 @@ struct NowPlayingView: View {
                     }
                 }
                 Button {
-                    coordinator.showDeviceSwitcher = true
+                    showDeviceSheet = true
                 } label: {
                     Label("Chuyển thiết bị phát", systemImage: "hifispeaker.2")
                 }
@@ -633,10 +654,10 @@ struct NowPlayingView: View {
 
             Spacer()
 
-            // 2. Device Switcher (PC <-> iPhone) — clean icon only, subtle green glow when PC active
+            // 2. Device Switcher (PC <-> iPhone) — opens sheet directly above NowPlayingView!
             Button {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                coordinator.showDeviceSwitcher = true
+                showDeviceSheet = true
             } label: {
                 ZStack(alignment: .topTrailing) {
                     Image(systemName: coordinator.isControllingPC ? "desktopcomputer" : "hifispeaker.2")
@@ -757,6 +778,49 @@ private struct AeriKaraokeLyricsView: View {
             .padding(.horizontal, 20)
             .padding(.vertical, 8)
 
+            // Compact timing fine-tuner (exact Aeri Desktop `Timing < 0.0s >` control for MV intros)
+            if let payload = coordinator.currentLyrics, !payload.synced.isEmpty {
+                HStack(spacing: 10) {
+                    Text("Đồng bộ lời")
+                        .font(AeriFont.medium(11.5))
+                        .foregroundStyle(.white.opacity(0.5))
+                    Spacer()
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        coordinator.lyricsOffsetMs -= 500
+                    } label: {
+                        Image(systemName: "minus")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(.white.opacity(0.85))
+                            .frame(width: 26, height: 24)
+                            .background(Color.white.opacity(0.10))
+                            .clipShape(Circle())
+                    }
+                    Button {
+                        coordinator.lyricsOffsetMs = 0
+                    } label: {
+                        let sec = Double(coordinator.lyricsOffsetMs) / 1000.0
+                        Text(String(format: "%+.1fs", sec))
+                            .font(AeriFont.mono(11.5))
+                            .foregroundStyle(coordinator.lyricsOffsetMs == 0 ? .white.opacity(0.55) : .white)
+                            .frame(minWidth: 42)
+                    }
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        coordinator.lyricsOffsetMs += 500
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(.white.opacity(0.85))
+                            .frame(width: 26, height: 24)
+                            .background(Color.white.opacity(0.10))
+                            .clipShape(Circle())
+                    }
+                }
+                .padding(.horizontal, 20)
+                .padding(.bottom, 8)
+            }
+
             Divider().overlay(Color.white.opacity(0.10))
 
             if coordinator.isLoadingLyrics {
@@ -769,15 +833,15 @@ private struct AeriKaraokeLyricsView: View {
                     Spacer()
                 }
             } else if let payload = coordinator.currentLyrics, !payload.synced.isEmpty {
-                TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !coordinator.activeIsPlaying)) { context in
-                    let leadMs: Int = payload.isWordSynced ? 150 : 115
-                    let clockMs = Int(coordinator.livePositionMs(at: context.date)) + leadMs
+                TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !coordinator.activeIsPlaying)) { context in
+                    let leadMs: Int = payload.isWordSynced ? 120 : 80
+                    let clockMs = Int(coordinator.livePositionMs(at: context.date)) + leadMs + coordinator.lyricsOffsetMs
                     let activeIdx = payload.synced.lastIndex(where: { $0.timeMs <= clockMs }) ?? -1
 
                     ScrollViewReader { proxy in
                         ScrollView(showsIndicators: false) {
-                            LazyVStack(alignment: .leading, spacing: 22) {
-                                Spacer().frame(height: 24)
+                            LazyVStack(alignment: .leading, spacing: 20) {
+                                Spacer().frame(height: 18)
 
                                 ForEach(Array(payload.synced.enumerated()), id: \.offset) { idx, line in
                                     let dist = activeIdx >= 0 ? abs(idx - activeIdx) : idx
@@ -796,11 +860,11 @@ private struct AeriKaraokeLyricsView: View {
                                     .onTapGesture {
                                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                         isUserBrowsing = false
-                                        coordinator.seek(toMs: Int64(line.timeMs))
+                                        coordinator.seek(toMs: Int64(max(0, line.timeMs - coordinator.lyricsOffsetMs)))
                                     }
                                 }
 
-                                Text("Nguồn lời bài hát: \(payload.source)")
+                                Text("Nguồn: \(payload.source)")
                                     .font(AeriFont.regular(11.5))
                                     .foregroundStyle(.white.opacity(0.32))
                                     .padding(.top, 20)
@@ -824,14 +888,14 @@ private struct AeriKaraokeLyricsView: View {
                         .onChange(of: activeIdx) { _, newIdx in
                             guard newIdx >= 0, newIdx != lastScrolledIndex, !isUserBrowsing else { return }
                             lastScrolledIndex = newIdx
-                            withAnimation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.65)) {
-                                proxy.scrollTo(newIdx, anchor: UnitPoint(x: 0.5, y: 0.36))
+                            withAnimation(.easeInOut(duration: 0.45)) {
+                                proxy.scrollTo(newIdx, anchor: UnitPoint(x: 0.5, y: 0.34))
                             }
                         }
                         .onAppear {
                             if activeIdx >= 0 {
                                 lastScrolledIndex = activeIdx
-                                proxy.scrollTo(activeIdx, anchor: UnitPoint(x: 0.5, y: 0.36))
+                                proxy.scrollTo(activeIdx, anchor: UnitPoint(x: 0.5, y: 0.34))
                             }
                         }
                     }
@@ -874,7 +938,11 @@ private struct AeriKaraokeLyricsView: View {
     }
 }
 
-/// One Aeri karaoke line with glowing sweep mask, word-level sync support, and depth-of-field blur.
+/// Clean Apple Music / Spotify-grade synced lyric row:
+/// - Constant `22.5pt` font size across ALL states -> ZERO line re-wrapping or pop-up jitter!
+/// - Instant crisp pure-white highlight for line-synced LRC (no dark 8-second sweep delay!)
+/// - Smooth word-by-word illumination ONLY when true per-word timestamps exist (Unison TTML)
+/// - Crisp calm readability for past & upcoming lines (zero blur by default)
 private struct AeriLyricRow: View {
     let line: LyricLine
     let clockMs: Int
@@ -883,128 +951,74 @@ private struct AeriLyricRow: View {
     let distance: Int
     let blurEnabled: Bool
 
-    private var lineProgress: Double {
+    private var breakProgress: Double {
         if isPast { return 1.0 }
         guard isActive else { return 0.0 }
-        if !line.words.isEmpty {
-            let totalChars = max(1, line.words.reduce(0) { $0 + max(1, $1.text.count) })
-            var litChars = 0.0
-            for w in line.words {
-                let c = Double(max(1, w.text.count))
-                if clockMs >= w.endMs {
-                    litChars += c
-                } else if clockMs > w.startMs {
-                    let span = max(1.0, Double(w.endMs - w.startMs))
-                    litChars += c * min(1.0, Double(clockMs - w.startMs) / span)
-                }
-            }
-            return min(1.0, max(0.0, litChars / Double(totalChars)))
-        }
         let span = max(400.0, Double(line.endMs - line.timeMs))
         return min(1.0, max(0.0, Double(clockMs - line.timeMs) / span))
     }
 
-    private var dimOpacity: Double {
+    private var restingOpacity: Double {
         if isActive { return 1.0 }
-        switch distance {
-        case 1: return 0.56
-        case 2: return 0.36
-        default: return 0.22
-        }
+        if isPast { return 0.34 }
+        return 0.52
     }
 
     private var depthBlur: CGFloat {
         guard blurEnabled && !isActive else { return 0 }
         switch distance {
         case 1: return 0.7
-        case 2: return 1.7
-        default: return 2.7
+        case 2: return 1.5
+        default: return 2.2
         }
     }
 
     var body: some View {
         if line.isInstrumental {
-            // Aeri breathing instrumental dots (`• • •`)
-            let p = lineProgress
+            let p = breakProgress
             HStack(spacing: 8) {
                 ForEach(0..<3, id: \.self) { i in
                     let threshold = Double(i) / 3.0
-                    let lit = isActive ? min(1.0, max(0.25, (p - threshold) * 3.0 + 0.25)) : 0.22
+                    let lit = isActive ? min(1.0, max(0.28, (p - threshold) * 3.0 + 0.28)) : 0.22
                     Circle()
                         .fill(Color.white.opacity(lit))
-                        .frame(width: isActive ? 9 : 7, height: isActive ? 9 : 7)
-                        .shadow(color: isActive ? .white.opacity(0.45 * lit) : .clear, radius: 6)
+                        .frame(width: 8, height: 8)
                 }
             }
             .padding(.vertical, 6)
             .opacity(isActive ? 1.0 : 0.35)
         } else {
-            let fontSize: CGFloat = isActive ? 25 : 23
+            let fontSize: CGFloat = 22.5
             Group {
-                if isActive {
-                    // True Aeri word-by-word flowing karaoke lighting across 1..N wrapped lines!
-                    flowingKaraokeText(fontSize: fontSize)
-                        .tracking(-0.35)
-                        .lineSpacing(4)
-                        .multilineTextAlignment(.leading)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .shadow(color: Color.white.opacity(0.32), radius: 9, x: 0, y: 0)
+                if isActive && !line.words.isEmpty {
+                    // True per-word timed karaoke (Unison TTML / enhanced LRC)
+                    wordSyncedText(fontSize: fontSize)
                 } else {
+                    // Crisp Apple Music / Spotify line highlight — instant, smooth, zero jitter
                     Text(line.text)
                         .font(AeriFont.bold(fontSize))
-                        .tracking(-0.35)
-                        .lineSpacing(4)
-                        .multilineTextAlignment(.leading)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .foregroundStyle(Color.white.opacity(dimOpacity))
+                        .foregroundColor(Color.white.opacity(restingOpacity))
                 }
             }
-            .scaleEffect(isActive ? 1.025 : 0.985, anchor: .leading)
+            .tracking(-0.3)
+            .lineSpacing(4)
+            .multilineTextAlignment(.leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .blur(radius: depthBlur)
-            .animation(.easeOut(duration: 0.25), value: isActive)
-            .animation(.easeOut(duration: 0.30), value: blurEnabled)
+            .animation(.easeInOut(duration: 0.26), value: isActive)
+            .animation(.easeInOut(duration: 0.26), value: isPast)
+            .animation(.easeOut(duration: 0.25), value: blurEnabled)
         }
     }
 
-    /// Builds a single native wrapped `Text` whose words light smoothly one-by-one from dim (0.30) to pure white (1.0).
-    /// Uses true word timestamps when available (Unison TTML / enhanced LRC), or character-pro-rated timing (`karaoke.rs`).
-    private func flowingKaraokeText(fontSize: CGFloat) -> Text {
+    private func wordSyncedText(fontSize: CGFloat) -> Text {
         let font = AeriFont.bold(fontSize)
-        if !line.words.isEmpty {
-            return line.words.reduce(Text("")) { acc, w in
-                let span = max(120.0, Double(w.endMs - w.startMs))
-                let t = min(1.0, max(0.0, Double(clockMs - w.startMs) / span))
-                let alpha = 0.30 + 0.70 * t
-                return acc + Text(w.text).font(font).foregroundColor(Color.white.opacity(alpha))
-            }
+        return line.words.reduce(Text("")) { acc, w in
+            let span = max(120.0, Double(w.endMs - w.startMs))
+            let t = min(1.0, max(0.0, Double(clockMs - w.startMs) / span))
+            let alpha = 0.44 + 0.56 * t
+            return acc + Text(w.text).font(font).foregroundColor(Color.white.opacity(alpha))
         }
-
-        // Character-weighted pro-rating across whitespace-separated tokens (mirrors Aeri `karaoke.rs`)
-        let rawWords = line.text.split(separator: " ", omittingEmptySubsequences: false).map(String.init)
-        guard !rawWords.isEmpty else {
-            return Text(line.text).font(font).foregroundColor(.white)
-        }
-        let totalWeight = Double(max(1, rawWords.reduce(0) { $0 + max(1, $1.count) }))
-        let lineSpan = max(450.0, Double(line.endMs - line.timeMs))
-        var cursorWeight = 0.0
-        var built = Text("")
-
-        for (i, token) in rawWords.enumerated() {
-            let weight = Double(max(1, token.count))
-            let startFrac = cursorWeight / totalWeight
-            let endFrac = (cursorWeight + weight) / totalWeight
-            cursorWeight += weight
-
-            let wStart = Double(line.timeMs) + startFrac * lineSpan
-            let wEnd = Double(line.timeMs) + endFrac * lineSpan
-            let wSpan = max(120.0, (wEnd - wStart) * 1.15)
-            let t = min(1.0, max(0.0, (Double(clockMs) - wStart) / wSpan))
-            let alpha = 0.30 + 0.70 * t
-            let piece = (i + 1 < rawWords.count) ? "\(token) " : token
-            built = built + Text(piece).font(font).foregroundColor(Color.white.opacity(alpha))
-        }
-        return built
     }
 }

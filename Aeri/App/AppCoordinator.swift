@@ -36,8 +36,10 @@ final class AppCoordinator: ObservableObject {
     @Published private(set) var currentLyrics: LyricsPayload?
     @Published private(set) var isLoadingLyrics: Bool = false
     @Published private(set) var pcDisplayPosMs: Int64 = 0
+    @Published var lyricsOffsetMs: Int = 0
 
     private var lyricsTrackId: String?
+    private var lyricsKnownDurationSec: Int = 0
     private var manualModeChosen = false
     private var cancellables = Set<AnyCancellable>()
     private var tickerTask: Task<Void, Never>?
@@ -114,6 +116,13 @@ final class AppCoordinator: ObservableObject {
             self.palette.update(for: self.activeTrack)
             self.ensureLyricsLoaded()
             self.reportPhoneStateToDesktop()
+        }
+        audio.onDurationResolved = { [weak self] track, durMs in
+            guard let self, self.activeTrack?.id == track.id else { return }
+            let sec = Int(durMs / 1000)
+            if sec > 0 && self.lyricsTrackId == track.id && self.lyricsKnownDurationSec == 0 {
+                self.ensureLyricsLoaded(forceReloadWithDurationSec: sec)
+            }
         }
         audio.onQueueChanged = { [weak self] in
             guard let self else { return }
@@ -617,15 +626,25 @@ final class AppCoordinator: ObservableObject {
         }
     }
 
-    func ensureLyricsLoaded() {
+    func ensureLyricsLoaded(forceReloadWithDurationSec: Int? = nil) {
         guard let track = activeTrack else {
             lyricsTrackId = nil
+            lyricsKnownDurationSec = 0
             currentLyrics = nil
             return
         }
-        guard track.id != lyricsTrackId else { return }
+        let knownSec = forceReloadWithDurationSec
+            ?? (activeDurationMs > 0 ? Int(activeDurationMs / 1000) : (track.duration ?? 0))
+
+        if forceReloadWithDurationSec == nil && track.id == lyricsTrackId {
+            return
+        }
+        if track.id != lyricsTrackId {
+            lyricsOffsetMs = 0
+            currentLyrics = nil
+        }
         lyricsTrackId = track.id
-        currentLyrics = nil
+        lyricsKnownDurationSec = knownSec
 
         if let offlineLyrics = downloads.localLyrics(for: track.id) {
             currentLyrics = offlineLyrics
@@ -634,7 +653,10 @@ final class AppCoordinator: ObservableObject {
 
         isLoadingLyrics = true
         Task { [weak self] in
-            let payload = await LyricsService.shared.fetchLyrics(for: track)
+            let payload = await LyricsService.shared.fetchLyrics(
+                for: track,
+                knownDurationSec: knownSec > 0 ? knownSec : nil
+            )
             guard let self, self.lyricsTrackId == track.id else { return }
             self.currentLyrics = payload
             self.isLoadingLyrics = false

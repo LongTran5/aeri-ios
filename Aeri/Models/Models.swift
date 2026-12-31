@@ -51,6 +51,13 @@ struct Track: Codable, Identifiable, Hashable, Sendable {
         return joined.isEmpty ? "Unknown Artist" : joined
     }
 
+    var rawArtworkURL: URL? {
+        if let best = thumbs.max(by: { $0.width < $1.width }) {
+            if let u = URL(string: Track.normalizeImageURL(best.url)) { return u }
+        }
+        return URL(string: "https://i.ytimg.com/vi/\(id)/hqdefault.jpg")
+    }
+
     var bestArtworkURL: URL? {
         if let best = thumbs.max(by: { $0.width < $1.width }) {
             let upgraded = Track.upgradeGoogleThumb(best.url)
@@ -63,12 +70,25 @@ struct Track: Codable, Identifiable, Hashable, Sendable {
         Int64(max(0, duration ?? 0)) * 1000
     }
 
+    static func normalizeImageURL(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("//") { return "https:\(trimmed)" }
+        return trimmed
+    }
+
+    /// Only upgrades standard `lh3.googleusercontent.com` square song thumbnails (`=w60-h60-l90-rj`).
+    /// NEVER mutates signed playlist collage URLs (`yt3.googleusercontent.com`, `yt3.ggpht.com`, `-c-`, `-k-`, `-p-`, `=s`)
+    /// which return HTTP 400/403 if size parameters are altered.
     static func upgradeGoogleThumb(_ raw: String) -> String {
-        guard raw.contains("googleusercontent.com"),
-              let range = raw.range(of: "=w\\d+-h\\d+[^&]*", options: .regularExpression) else {
-            return raw
+        let normalized = normalizeImageURL(raw)
+        guard normalized.contains("lh3.googleusercontent.com"),
+              !normalized.contains("-c-"),
+              !normalized.contains("-k-"),
+              !normalized.contains("-p-"),
+              let range = normalized.range(of: "=w\\d+-h\\d+-l\\d+-rj$", options: .regularExpression) else {
+            return normalized
         }
-        return raw.replacingCharacters(in: range, with: "=w544-h544-l90-rj")
+        return normalized.replacingCharacters(in: range, with: "=w544-h544-l90-rj")
     }
 
     static func isValidVideoId(_ id: String) -> Bool {
@@ -96,7 +116,8 @@ struct PlaylistSummary: Codable, Identifiable, Hashable, Sendable {
 
     var artworkURL: URL? {
         guard let coverURL, !coverURL.isEmpty else { return nil }
-        return URL(string: Track.upgradeGoogleThumb(coverURL))
+        // Keep exact signed playlist collage / custom cover URL intact (only normalize `//` scheme)
+        return URL(string: Track.normalizeImageURL(coverURL))
     }
 }
 
