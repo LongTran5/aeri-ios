@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+build/
+*.xcodeproj/
+*.xcworkspace/
+.DS_Store

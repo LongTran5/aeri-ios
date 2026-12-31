@@ -1,0 +1,16 @@
+{
+  "name": "Aeri iOS Feed",
+  "identifier": "app.aerimusic.ios.source",
+  "subtitle": "Nghe YouTube Music độc lập, Offline & Aeri Link Spotify Connect cho iPhone",
+  "apps": [
+    {
+      "name": "Aeri",
+      "bundleIdentifier": "app.aerimusic.ios",
+      "developerName": "Aeri Open Source",
+      "subtitle": "YouTube Music Native + Offline + Aeri Link PC Sync",
+      "localizedDescription": "Ứng dụng Aeri bản địa cho iPhone: nghe nhạc độc lập không cần bật PC, tải nghe Offline (.m4a + lyrics), và kết nối hai chiều Aeri Link chuyển nhạc PC <-> iPhone như Spotify Connect.",
+      "tintColor": "#FF4E45",
+      "versions": []
+    }
+  ]
+}

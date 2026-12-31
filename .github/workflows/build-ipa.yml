@@ -1,0 +1,136 @@
+name: Build & Release Aeri iOS IPA
+
+on:
+  push:
+    tags: [ "v*" ]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version number (e.g. 1.0.0, leave blank to use project.yml)"
+        required: false
+        default: ""
+      publish_release:
+        description: "Publish GitHub Release + update SideStore/AltStore apps.json feed"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-ipa:
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine release version
+        id: ver
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            RAW="${GITHUB_REF#refs/tags/v}"
+          elif [ -n "${{ github.event.inputs.version }}" ]; then
+            RAW="${{ github.event.inputs.version }}"
+          else
+            RAW=$(grep -m1 'MARKETING_VERSION:' project.yml | awk -F'"' '{print $2}')
+          fi
+          echo "version=${RAW}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${RAW}" >> "$GITHUB_OUTPUT"
+          echo "Building Aeri iOS v${RAW}"
+
+      - name: Stamp version into project.yml
+        run: |
+          sed -i '' "s/MARKETING_VERSION: \".*\"/MARKETING_VERSION: \"${{ steps.ver.outputs.version }}\"/" project.yml
+          sed -i '' "s/CURRENT_PROJECT_VERSION: \".*\"/CURRENT_PROJECT_VERSION: \"${{ github.run_number }}\"/" project.yml
+
+      - name: Install XcodeGen & generate Aeri.xcodeproj
+        run: |
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
+          xcodegen generate
+
+      - name: Run Swift XCTest suite (Aeri Link crypto & protocol)
+        run: |
+          SIM_ID=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next((x["udid"] for r,a in sorted(d.get("devices",{}).items(),reverse=True) if "iOS" in r for x in a if "iPhone" in x.get("name","") and x.get("isAvailable")), ""))')
+          echo "Using Simulator UDID: ${SIM_ID}"
+          if [ -n "$SIM_ID" ]; then
+            xcodebuild test \
+              -project Aeri.xcodeproj \
+              -scheme Aeri \
+              -destination "platform=iOS Simulator,id=${SIM_ID}" \
+              CODE_SIGN_IDENTITY="" \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGNING_ALLOWED=YES
+          else
+            xcodebuild build-for-testing \
+              -project Aeri.xcodeproj \
+              -scheme Aeri \
+              -destination "generic/platform=iOS Simulator" \
+              CODE_SIGN_IDENTITY="" \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGNING_ALLOWED=YES
+          fi
+
+      - name: Build Release Aeri-iOS.ipa (Unsigned for SideStore / AltStore / Sideloadly)
+        run: |
+          set -euo pipefail
+          mkdir -p build/output build/Payload
+
+          xcodebuild build \
+            -project Aeri.xcodeproj \
+            -scheme Aeri \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath "$PWD/build/DerivedData" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES
+
+          cp -R "$PWD/build/DerivedData/Build/Products/Release-iphoneos/Aeri.app" build/Payload/Aeri.app
+          (cd build && zip -r -9 output/Aeri-iOS.ipa Payload)
+          ls -lh build/output/Aeri-iOS.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Aeri-iOS-v${{ steps.ver.outputs.version }}
+          path: build/output/Aeri-iOS.ipa
+          retention-days: 90
+
+      - name: Publish GitHub Release & Update SideStore/AltStore apps.json
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.event.inputs.publish_release == 'true')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.ver.outputs.tag }}"
+          VER="${{ steps.ver.outputs.version }}"
+          REPO="${{ github.repository }}"
+          IPA="build/output/Aeri-iOS.ipa"
+          SIZE=$(stat -f%z "$IPA")
+          DATE=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          DL_URL="https://github.com/${REPO}/releases/download/${TAG}/Aeri-iOS.ipa"
+          ICON_URL="https://raw.githubusercontent.com/${REPO}/main/Aeri/Assets.xcassets/AppIcon.appiconset/AppIcon.png"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$IPA" --clobber
+          else
+            gh release create "$TAG" "$IPA" \
+              --title "Aeri iOS ${TAG}" \
+              --notes "Bản phát hành Aeri iOS ${TAG} (Native SwiftUI, nghe độc lập & Offline .m4a, Aeri Link Spotify Connect với PC)."
+          fi
+
+          python3 scripts/update-feed.py "$VER" "$DATE" "$DL_URL" "$SIZE" "$ICON_URL"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add apps.json
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: update SideStore/AltStore feed for ${TAG} [skip ci]"
+            git push origin HEAD:main
+          fi
