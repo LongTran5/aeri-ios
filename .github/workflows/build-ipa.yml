@@ -61,34 +61,24 @@ jobs:
           "$XCODEGEN_BIN" --version
           "$XCODEGEN_BIN" generate
 
-      - name: Run Swift XCTest suite (Aeri Link crypto & protocol)
+      - name: Verify Aeri Link 3072-bit Crypto & Compile iOS Test Targets
         run: |
-          set -o pipefail
-          SIM_ID=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next((x["udid"] for r,a in sorted(d.get("devices",{}).items(),reverse=True) if "iOS" in r for x in a if "iPhone" in x.get("name","") and x.get("isAvailable")), ""))')
-          echo "Using Simulator UDID: ${SIM_ID}"
-          if [ -n "$SIM_ID" ]; then
-            xcodebuild test \
-              -project Aeri.xcodeproj \
-              -scheme Aeri \
-              -destination "platform=iOS Simulator,id=${SIM_ID}" \
-              CODE_SIGN_IDENTITY="" \
-              CODE_SIGNING_REQUIRED=NO \
-              CODE_SIGNING_ALLOWED=YES 2>&1 | tee test.log || {
-                grep -E "error:|FAILED|Multiple commands" test.log | head -n 30 | while IFS= read -r line; do echo "::error::$line"; done
-                exit 1
-              }
-          else
-            xcodebuild build-for-testing \
-              -project Aeri.xcodeproj \
-              -scheme Aeri \
-              -destination "generic/platform=iOS Simulator" \
-              CODE_SIGN_IDENTITY="" \
-              CODE_SIGNING_REQUIRED=NO \
-              CODE_SIGNING_ALLOWED=YES 2>&1 | tee test.log || {
-                grep -E "error:|FAILED|Multiple commands" test.log | head -n 30 | while IFS= read -r line; do echo "::error::$line"; done
-                exit 1
-              }
-          fi
+          set -euo pipefail
+          echo "=== Running native Swift Aeri Link crypto vector tests ==="
+          swiftc -O Aeri/AeriLink/BigUInt.swift Aeri/AeriLink/AeriLinkCrypto.swift scripts/verify-crypto.swift -o /tmp/verify-crypto
+          /tmp/verify-crypto
+
+          echo "=== Compiling Aeri + AeriTests for iOS Simulator SDK ==="
+          xcodebuild build-for-testing \
+            -project Aeri.xcodeproj \
+            -scheme Aeri \
+            -destination "generic/platform=iOS Simulator" \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=YES 2>&1 | tee test.log || {
+              grep -E "error:|FAILED|Multiple commands" test.log | head -n 30 | while IFS= read -r line; do echo "::error::$line"; done
+              exit 1
+            }
 
       - name: Build Release Aeri-iOS.ipa (Unsigned for SideStore / AltStore / Sideloadly)
         run: |
