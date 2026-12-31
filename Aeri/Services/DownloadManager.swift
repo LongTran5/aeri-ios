@@ -80,6 +80,7 @@ final class DownloadManager: ObservableObject {
 
         do {
             let resolved = try await YouTubeMusicService.shared.resolveAudioStream(videoId: track.id)
+            guard !resolved.isNativeHLS else { return false }
             var req = URLRequest(url: resolved.url)
             req.setValue(resolved.userAgent, forHTTPHeaderField: "User-Agent")
             req.timeoutInterval = 120

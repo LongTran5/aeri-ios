@@ -116,7 +116,21 @@ struct PlaylistDetailView: View {
             }
             .padding(.bottom, 140)
         }
-        .background(theme.background.ignoresSafeArea())
+        .background {
+            ZStack(alignment: .top) {
+                theme.background
+                LinearGradient(
+                    colors: [
+                        theme.accent.opacity(theme == .lightFrost ? 0.14 : 0.24),
+                        Color.clear,
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: 280)
+            }
+            .ignoresSafeArea()
+        }
         .navigationBarTitleDisplayMode(.inline)
         .task {
             await load()

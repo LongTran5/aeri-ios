@@ -106,6 +106,13 @@ final class AppCoordinator: ObservableObject {
                 self.link.sendPhoneQueue(version: self.audio.queueVersion, tracks: self.audio.queue)
             }
         }
+
+        audio.$errorMessage
+            .compactMap { $0 }
+            .sink { [weak self] msg in
+                self?.showToast(msg)
+            }
+            .store(in: &cancellables)
     }
 
     private func wireAeriLinkCallbacks() {

@@ -23,11 +23,22 @@ struct YouTubeAuthSession: Codable, Sendable {
     let accountName: String?
 }
 
+struct ByteRange: Sendable, Equatable {
+    let start: Int64
+    let end: Int64
+    var length: Int64 { max(0, end - start + 1) }
+}
+
 struct ResolvedStream: Sendable {
     let url: URL
     let userAgent: String
     let bitrate: Int
     let expiresAt: Date
+    let initRange: ByteRange?
+    let indexRange: ByteRange?
+    let contentLength: Int64?
+    let durationMs: Int64?
+    let isNativeHLS: Bool
 }
 
 /// Standalone YouTube Music InnerTube client running directly on iPhone (no PC required).
@@ -400,14 +411,25 @@ actor YouTubeMusicService {
                 guard let mime = f["mimeType"] as? String, f["url"] is String else { return false }
                 return mime.hasPrefix("audio/mp4")
             }
-            .sorted { (($0["bitrate"] as? NSNumber)?.intValue ?? 0) > (($1["bitrate"] as? NSNumber)?.intValue ?? 0) }
+            .sorted { a, b in
+                let aItag = (a["itag"] as? NSNumber)?.intValue ?? 0
+                let bItag = (b["itag"] as? NSNumber)?.intValue ?? 0
+                // Prefer itag 140 (128kbps AAC-LC, universal iOS hardware decode)
+                if (aItag == 140) != (bItag == 140) { return aItag == 140 }
+                return ((a["bitrate"] as? NSNumber)?.intValue ?? 0) > ((b["bitrate"] as? NSNumber)?.intValue ?? 0)
+            }
 
         if let best = mp4Audios.first, let rawUrl = best["url"] as? String, let streamUrl = URL(string: rawUrl) {
             return ResolvedStream(
                 url: streamUrl,
                 userAgent: userAgent,
                 bitrate: (best["bitrate"] as? NSNumber)?.intValue ?? 128_000,
-                expiresAt: Date().addingTimeInterval(90 * 60)
+                expiresAt: Date().addingTimeInterval(90 * 60),
+                initRange: parseByteRange(best["initRange"]),
+                indexRange: parseByteRange(best["indexRange"]),
+                contentLength: parseInt64(best["contentLength"]),
+                durationMs: parseInt64(best["approxDurationMs"]),
+                isNativeHLS: false
             )
         }
 
@@ -416,10 +438,45 @@ actor YouTubeMusicService {
                 url: hlsUrl,
                 userAgent: userAgent,
                 bitrate: 128_000,
-                expiresAt: Date().addingTimeInterval(60 * 60)
+                expiresAt: Date().addingTimeInterval(60 * 60),
+                initRange: nil,
+                indexRange: nil,
+                contentLength: nil,
+                durationMs: nil,
+                isNativeHLS: true
             )
         }
         throw YouTubeMusicError.noPlayableStream
+    }
+
+    /// Downloads the tiny (~300–500 byte) `sidx` index box for a fragmented `ftypdash` stream.
+    func fetchSidxData(for stream: ResolvedStream) async throws -> Data? {
+        guard let idx = stream.indexRange, idx.length > 0, idx.length <= 1_048_576 else { return nil }
+        var req = URLRequest(url: stream.url)
+        req.timeoutInterval = 12
+        req.setValue("bytes=\(idx.start)-\(idx.end)", forHTTPHeaderField: "Range")
+        req.setValue(stream.userAgent, forHTTPHeaderField: "User-Agent")
+        let (data, response) = try await URLSession.shared.data(for: req)
+        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            return nil
+        }
+        return data
+    }
+
+    private func parseInt64(_ raw: Any?) -> Int64? {
+        if let n = raw as? NSNumber { return n.int64Value }
+        if let s = raw as? String { return Int64(s) }
+        return nil
+    }
+
+    private func parseByteRange(_ raw: Any?) -> ByteRange? {
+        guard let dict = raw as? [String: Any],
+              let start = parseInt64(dict["start"]),
+              let end = parseInt64(dict["end"]),
+              end >= start else {
+            return nil
+        }
+        return ByteRange(start: start, end: end)
     }
 
     // MARK: - InnerTube JSON Parsers

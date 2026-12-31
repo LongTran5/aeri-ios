@@ -75,6 +75,18 @@ jobs:
             exit 1
           }
 
+          echo "=== Running REAL Apple AVFoundation HLS v7 fMP4 Audio Tests ==="
+          mkdir -p /tmp/audio_test
+          cp scripts/verify-audio.swift /tmp/audio_test/main.swift
+          swiftc -O Aeri/Services/LocalHLSServer.swift /tmp/audio_test/main.swift -o /tmp/verify-audio 2>&1 | tee swiftc_audio.log || {
+            cat swiftc_audio.log | head -n 30 | while IFS= read -r line; do echo "::error::$line"; done
+            exit 1
+          }
+          /tmp/verify-audio 2>&1 | tee audio.log || {
+            cat audio.log | while IFS= read -r line; do echo "::error::$line"; done
+            exit 1
+          }
+
           echo "=== Compiling Aeri + AeriTests for iOS Simulator SDK ==="
           xcodebuild build-for-testing \
             -project Aeri.xcodeproj \
@@ -138,7 +150,7 @@ jobs:
           else
             gh release create "$TAG" "$IPA" \
               --title "Aeri iOS ${TAG}" \
-              --notes "Bản phát hành Aeri iOS ${TAG} (Native SwiftUI, nghe độc lập & Offline .m4a, Aeri Link Spotify Connect với PC)."
+              --notes "Bản vá Aeri iOS ${TAG}: Sửa triệt để lỗi mất tiếng trên iPhone (HLS v7 fMP4 native cho cả Online & Offline), sửa lỗi giao diện bị phóng to mất nút Quay lại/Skip/Lời bài hát, và thiết kế lại toàn bộ UI theo phong cách Spotify + Apple Music."
           fi
 
           python3 scripts/update-feed.py "$VER" "$DATE" "$DL_URL" "$SIZE" "$ICON_URL"

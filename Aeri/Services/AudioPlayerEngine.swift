@@ -32,8 +32,12 @@ final class AudioPlayerEngine: ObservableObject {
     private let player = AVPlayer()
     private let observers = PlayerObserverBag()
     private var statusObserver: NSKeyValueObservation?
+    private var timeControlObserver: NSKeyValueObservation?
     private var sleepTimerTask: Task<Void, Never>?
     private var loadGeneration = 0
+    private var pendingStartPosMs: Int64 = 0
+    private var pendingAutoplay: Bool = false
+    private var didApplyInitialSeek: Bool = false
     private var cachedArtworkImage: UIImage?
     private var cachedArtworkTrackId: String?
 
@@ -44,6 +48,7 @@ final class AudioPlayerEngine: ObservableObject {
 
     init() {
         observers.player = player
+        player.automaticallyWaitsToMinimizeStalling = true
         configureAudioSession()
         configureRemoteCommands()
         observePlayer()
@@ -150,6 +155,27 @@ final class AudioPlayerEngine: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self, note.object as? AVPlayerItem === self.player.currentItem else { return }
                 self.handleTrackEnded()
+            }
+        }
+
+        timeControlObserver = player.observe(\.timeControlStatus, options: [.new]) { [weak self] p, _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.player.currentItem != nil else { return }
+                switch p.timeControlStatus {
+                case .playing:
+                    self.isPlaying = true
+                    self.isLoading = false
+                    self.updateNowPlayingInfo()
+                case .waitingToPlayAtSpecifiedRate:
+                    self.isLoading = true
+                case .paused:
+                    if self.didApplyInitialSeek {
+                        self.isPlaying = false
+                        self.updateNowPlayingInfo()
+                    }
+                @unknown default:
+                    break
+                }
             }
         }
     }
@@ -273,35 +299,78 @@ final class AudioPlayerEngine: ObservableObject {
         onStateChanged?()
     }
 
-    private func loadCurrentTrack(startPosMs: Int64, autoplay: Bool) {
+    private func loadCurrentTrack(startPosMs: Int64, autoplay: Bool, isRetry: Bool = false) {
         loadGeneration += 1
         let gen = loadGeneration
         guard let track = currentTrack else { return }
 
+        statusObserver = nil
         errorMessage = nil
         isLoading = true
         positionMs = max(0, startPosMs)
         durationMs = track.durationMs
+        pendingStartPosMs = max(0, startPosMs)
+        pendingAutoplay = autoplay
+        didApplyInitialSeek = false
         player.pause()
         isPlaying = false
-        DownloadManager.shared.recordHistory(track)
+        if !isRetry {
+            DownloadManager.shared.recordHistory(track)
+        }
         loadNowPlayingArtwork(for: track)
         updateNowPlayingInfo()
         onStateChanged?()
 
         Task { [weak self] in
             guard let self else { return }
-            let asset: AVURLAsset
+            let playableURL: URL
+            var isOfflineTrack = false
+
             if let localURL = DownloadManager.shared.localAudioURL(for: track.id) {
-                asset = AVURLAsset(url: localURL)
+                isOfflineTrack = true
+                // Offline YouTube `itag 140` `.m4a` files are `ftypdash` fragmented MP4:
+                // wrap them in a local HLS v7 VOD manifest served over 127.0.0.1 byte-ranges
+                // so iOS 17/18/26 AVPlayer decodes them natively even in Airplane Mode.
+                if let layout = DashSidxParser.parseLocalFile(at: localURL) {
+                    do {
+                        playableURL = try await LocalHLSServer.shared.registerLocalDashFile(fileURL: localURL, layout: layout)
+                    } catch {
+                        playableURL = localURL
+                    }
+                } else {
+                    playableURL = localURL
+                }
             } else {
                 do {
-                    let resolved = try await YouTubeMusicService.shared.resolveAudioStream(videoId: track.id)
-                    guard gen == self.loadGeneration else { return }
-                    asset = AVURLAsset(
-                        url: resolved.url,
-                        options: ["AVURLAssetHTTPHeaderFieldsKey": ["User-Agent": resolved.userAgent]]
+                    let resolved = try await YouTubeMusicService.shared.resolveAudioStream(
+                        videoId: track.id,
+                        forceRefresh: isRetry
                     )
+                    guard gen == self.loadGeneration else { return }
+                    if self.durationMs == 0, let dur = resolved.durationMs, dur > 0 {
+                        self.durationMs = dur
+                    }
+
+                    if resolved.isNativeHLS {
+                        playableURL = resolved.url
+                    } else if let initRange = resolved.initRange,
+                              let indexRange = resolved.indexRange,
+                              let sidxData = try? await YouTubeMusicService.shared.fetchSidxData(for: resolved) {
+                        let segments = DashSidxParser.parseSidx(data: sidxData, sidxEndOffset: indexRange.end)
+                        if !segments.isEmpty {
+                            let m3u8 = DashSidxParser.buildHLSPlaylist(
+                                mediaURI: resolved.url.absoluteString,
+                                initOffset: initRange.start,
+                                initLength: initRange.length,
+                                segments: segments
+                            )
+                            playableURL = try await LocalHLSServer.shared.registerOnlinePlaylist(m3u8: m3u8)
+                        } else {
+                            playableURL = resolved.url
+                        }
+                    } else {
+                        playableURL = resolved.url
+                    }
                 } catch {
                     guard gen == self.loadGeneration else { return }
                     self.isLoading = false
@@ -312,27 +381,39 @@ final class AudioPlayerEngine: ObservableObject {
             }
 
             guard gen == self.loadGeneration else { return }
+            let asset = AVURLAsset(url: playableURL)
             let item = AVPlayerItem(asset: asset)
+
             self.statusObserver = item.observe(\.status, options: [.new]) { [weak self] playerItem, _ in
                 Task { @MainActor [weak self] in
                     guard let self, gen == self.loadGeneration else { return }
                     switch playerItem.status {
                     case .readyToPlay:
-                        self.isLoading = false
                         let durSec = CMTimeGetSeconds(playerItem.duration)
                         if durSec.isFinite && durSec > 0 {
                             self.durationMs = Int64(durSec * 1000)
                         }
-                        if autoplay {
-                            self.player.rate = Float(self.speed)
-                            self.isPlaying = true
+
+                        if !self.didApplyInitialSeek && self.pendingStartPosMs > 500 {
+                            self.didApplyInitialSeek = true
+                            let target = CMTime(seconds: Double(self.pendingStartPosMs) / 1000.0, preferredTimescale: 600)
+                            self.player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+                                Task { @MainActor [weak self] in
+                                    self?.finishReadyToPlay(gen: gen)
+                                }
+                            }
+                        } else {
+                            self.finishReadyToPlay(gen: gen)
                         }
-                        self.updateNowPlayingInfo()
-                        self.onStateChanged?()
                     case .failed:
+                        if !isOfflineTrack && !isRetry {
+                            // Stream URL may have expired — silently refresh once before failing
+                            self.loadCurrentTrack(startPosMs: self.pendingStartPosMs, autoplay: self.pendingAutoplay, isRetry: true)
+                            return
+                        }
                         self.isLoading = false
                         self.isPlaying = false
-                        self.errorMessage = playerItem.error?.localizedDescription ?? "Không thể phát bài hát này."
+                        self.errorMessage = "Không phát được âm thanh: \(playerItem.error?.localizedDescription ?? "Lỗi không xác định")"
                         self.onStateChanged?()
                     default:
                         break
@@ -340,29 +421,46 @@ final class AudioPlayerEngine: ObservableObject {
                 }
             }
 
-            try? AVAudioSession.sharedInstance().setActive(true)
-            self.player.replaceCurrentItem(with: item)
+            let session = AVAudioSession.sharedInstance()
+            try? session.setCategory(.playback, mode: .default)
+            try? session.setActive(true)
+            self.player.isMuted = false
             self.player.volume = Float(self.volume)
-            if startPosMs > 500 {
-                let target = CMTime(seconds: Double(startPosMs) / 1000.0, preferredTimescale: 600)
-                await self.player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
-            }
-            if autoplay {
-                self.player.rate = Float(self.speed)
-                self.isPlaying = true
-                self.isLoading = false
-                self.updateNowPlayingInfo()
-                self.onStateChanged?()
-            }
+            self.player.replaceCurrentItem(with: item)
         }
+    }
+
+    private func finishReadyToPlay(gen: Int) {
+        guard gen == loadGeneration else { return }
+        didApplyInitialSeek = true
+        isLoading = false
+        if pendingAutoplay {
+            let session = AVAudioSession.sharedInstance()
+            try? session.setCategory(.playback, mode: .default)
+            try? session.setActive(true)
+            player.isMuted = false
+            player.volume = Float(volume)
+            player.playImmediately(atRate: Float(speed))
+            isPlaying = true
+        }
+        updateNowPlayingInfo()
+        onStateChanged?()
     }
 
     // MARK: - Transport Controls
 
     func play() {
         guard currentTrack != nil else { return }
-        try? AVAudioSession.sharedInstance().setActive(true)
-        player.rate = Float(speed)
+        if player.currentItem == nil {
+            loadCurrentTrack(startPosMs: positionMs, autoplay: true)
+            return
+        }
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .default)
+        try? session.setActive(true)
+        player.isMuted = false
+        player.volume = Float(volume)
+        player.playImmediately(atRate: Float(speed))
         isPlaying = true
         updateNowPlayingInfo()
         onStateChanged?()
