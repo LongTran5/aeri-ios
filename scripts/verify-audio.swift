@@ -242,24 +242,29 @@ Task {
 
         try engine.enableManualRenderingMode(.offline, format: af.processingFormat, maximumFrameCount: 4096)
         try engine.start()
-        await playerNode.scheduleFile(af, at: nil)
+        playerNode.scheduleFile(af, at: nil, completionHandler: nil)
         playerNode.play()
 
         guard let outBuf = AVAudioPCMBuffer(pcmFormat: engine.manualRenderingFormat, frameCapacity: 4096) else {
             throw NSError(domain: "Verify", code: 20, userInfo: [NSLocalizedDescriptionKey: "Failed to allocate manual render buffer"])
         }
-        let status = try engine.renderOffline(2048, to: outBuf)
-        if status != .success || outBuf.frameLength == 0 {
-            throw NSError(domain: "Verify", code: 21, userInfo: [NSLocalizedDescriptionKey: "AVAudioEngine offline render failed: status=\(status.rawValue)"])
-        }
-        var sumSq: Double = 0
-        if let ch = outBuf.floatChannelData?[0] {
-            for i in 0..<Int(outBuf.frameLength) {
-                let s = Double(ch[i])
-                sumSq += s * s
+        var maxRms: Double = 0
+        for _ in 0..<2 {
+            let status = try engine.renderOffline(4096, to: outBuf)
+            if status != .success || outBuf.frameLength == 0 {
+                throw NSError(domain: "Verify", code: 21, userInfo: [NSLocalizedDescriptionKey: "AVAudioEngine offline render failed: status=\(status.rawValue)"])
             }
+            var sumSq: Double = 0
+            if let ch = outBuf.floatChannelData?[0] {
+                for i in 0..<Int(outBuf.frameLength) {
+                    let s = Double(ch[i])
+                    sumSq += s * s
+                }
+            }
+            let rms = sqrt(sumSq / Double(max(1, outBuf.frameLength)))
+            if rms > maxRms { maxRms = rms }
         }
-        let rms = sqrt(sumSq / Double(max(1, outBuf.frameLength)))
+        let rms = maxRms
         engine.stop()
         if rms <= 0.001 {
             throw NSError(domain: "Verify", code: 22, userInfo: [NSLocalizedDescriptionKey: "AVAudioEngine Studio EQ output was silent! rms=\(rms)"])

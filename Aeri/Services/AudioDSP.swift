@@ -31,7 +31,7 @@ enum DashToADTSConverter {
             if boxType == "moof" {
                 lastMoofStart = cursor
                 let moofEnd = cursor + boxSize
-                if let parsed = parseMoofSamples(mp4Data, start: cursor + hdrLen, end: moofEnd) {
+                if let parsed = parseMoofSamples(in: mp4Data, start: cursor + hdrLen, end: moofEnd) {
                     lastSampleSizes = parsed.sizes
                     lastDataOffset = parsed.dataOffset
                 } else {
