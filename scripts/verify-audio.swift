@@ -120,10 +120,11 @@ Task {
         }
 
         // 4. REAL Apple AVFoundation CoreMedia test: load our HLS v7 fMP4 via AVURLAsset & AVPlayerItem!
+        // Note: For HLS (.m3u8), AVURLAsset.tracks is intentionally empty per Apple docs;
+        // tracks are populated on AVPlayerItem.tracks once item.status == .readyToPlay.
         let asset = AVURLAsset(url: hlsURL)
         let isPlayable = try await asset.load(.isPlayable)
         let duration = try await asset.load(.duration)
-        let audioTracks = try await asset.loadTracks(withMediaType: .audio)
         let durSec = CMTimeGetSeconds(duration)
 
         if !isPlayable {
@@ -132,13 +133,11 @@ Task {
         if !durSec.isFinite || durSec < 0.4 {
             throw NSError(domain: "Verify", code: 7, userInfo: [NSLocalizedDescriptionKey: "AVURLAsset duration invalid: \(durSec)"])
         }
-        if audioTracks.isEmpty {
-            throw NSError(domain: "Verify", code: 8, userInfo: [NSLocalizedDescriptionKey: "AVURLAsset has 0 audio tracks!"])
-        }
 
-        // Also verify AVPlayerItem reaches .readyToPlay!
+        // Verify AVPlayerItem reaches .readyToPlay, exposes audio track, and decodes without error!
         let item = AVPlayerItem(asset: asset)
         let player = AVPlayer(playerItem: item)
+        player.isMuted = true
         var ready = false
         for _ in 0..<80 {
             if item.status == .readyToPlay {
@@ -150,11 +149,24 @@ Task {
             }
             try await Task.sleep(nanoseconds: 100_000_000)
         }
-        player.pause()
         if !ready {
             throw NSError(domain: "Verify", code: 10, userInfo: [NSLocalizedDescriptionKey: "AVPlayerItem timed out waiting for readyToPlay"])
         }
-        print("REAL APPLE AVFOUNDATION PASSED: isPlayable=\(isPlayable), duration=\(String(format: "%.3fs", durSec)), audioTracks=\(audioTracks.count), status=readyToPlay!")
+        let itemAudioTracks = item.tracks.filter { $0.assetTrack?.mediaType == .audio }
+        if itemAudioTracks.isEmpty {
+            throw NSError(domain: "Verify", code: 8, userInfo: [NSLocalizedDescriptionKey: "AVPlayerItem has 0 audio tracks after readyToPlay!"])
+        }
+        player.play()
+        try await Task.sleep(nanoseconds: 250_000_000)
+        if item.status == .failed {
+            throw NSError(domain: "Verify", code: 11, userInfo: [NSLocalizedDescriptionKey: "AVPlayerItem failed during playback: \(item.error?.localizedDescription ?? "unknown")"])
+        }
+        if let errEvents = item.errorLog()?.events, !errEvents.isEmpty {
+            let desc = errEvents.map { "\($0.errorStatusCode): \($0.errorComment ?? "")" }.joined(separator: "; ")
+            throw NSError(domain: "Verify", code: 12, userInfo: [NSLocalizedDescriptionKey: "AVPlayerItem errorLog non-empty: \(desc)"])
+        }
+        player.pause()
+        print("REAL APPLE AVFOUNDATION PASSED: isPlayable=\(isPlayable), duration=\(String(format: "%.3fs", durSec)), itemAudioTracks=\(itemAudioTracks.count), status=readyToPlay, errorLog=0!")
     } catch {
         state.failure = error.localizedDescription
     }
