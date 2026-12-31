@@ -150,7 +150,7 @@ jobs:
           else
             gh release create "$TAG" "$IPA" \
               --title "Aeri iOS ${TAG}" \
-              --notes "Aeri iOS ${TAG}: Thêm tính năng AutoMix chuyển bài mượt + cân bằng âm lượng -14 LUFS giống Spotify, sửa nút Đổi thiết bị phát mở ngay trong màn hình đang nghe nhạc, sửa lỗi mất ảnh bìa Playlist (Sleep from Spotify, MCK...), và làm lại Lời bài hát mượt sắc nét (tắt blur mặc định, hết lỗi nhảy phóng to/thu nhỏ, khớp nhịp + nút chỉnh lệch ±0.5s)."
+              --notes "Aeri iOS ${TAG}: Sửa triệt để chạm vào từng câu lời bài hát để tua ngay lập tức (tách ScrollView khỏi TimelineView + dùng nút bấm toàn chiều rộng), sửa lỗi tìm kiếm lời chạy cho bài hát tiếng Việt có '(cùng với ...)' / 'và' / MV dài hơn bản gốc để lời luôn chạy mượt theo nhạc."
           fi
 
           python3 scripts/update-feed.py "$VER" "$DATE" "$DL_URL" "$SIZE" "$ICON_URL"

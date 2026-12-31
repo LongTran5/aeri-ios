@@ -648,17 +648,21 @@ final class AppCoordinator: ObservableObject {
 
         if let offlineLyrics = downloads.localLyrics(for: track.id) {
             currentLyrics = offlineLyrics
-            return
+            if !offlineLyrics.synced.isEmpty {
+                return
+            }
         }
 
-        isLoadingLyrics = true
+        isLoadingLyrics = (currentLyrics == nil)
         Task { [weak self] in
             let payload = await LyricsService.shared.fetchLyrics(
                 for: track,
                 knownDurationSec: knownSec > 0 ? knownSec : nil
             )
             guard let self, self.lyricsTrackId == track.id else { return }
-            self.currentLyrics = payload
+            if let payload, (!payload.synced.isEmpty || self.currentLyrics == nil) {
+                self.currentLyrics = payload
+            }
             self.isLoadingLyrics = false
         }
     }

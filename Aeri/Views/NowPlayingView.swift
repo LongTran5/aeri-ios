@@ -52,6 +52,23 @@ struct NowPlayingView: View {
                     switch activePanel {
                     case .player:
                         playerPanel(width: w, height: h)
+                            .gesture(
+                                DragGesture(minimumDistance: 28)
+                                    .onChanged { val in
+                                        if val.translation.height > 0 && abs(val.translation.height) > abs(val.translation.width) * 1.4 {
+                                            dismissDragY = val.translation.height * 0.65
+                                        }
+                                    }
+                                    .onEnded { val in
+                                        if val.translation.height > 105 {
+                                            dismiss()
+                                        } else {
+                                            withAnimation(.spring(response: 0.3, dampingFraction: 0.82)) {
+                                                dismissDragY = 0
+                                            }
+                                        }
+                                    }
+                            )
                     case .lyrics:
                         AeriKaraokeLyricsView(
                             width: w,
@@ -79,23 +96,6 @@ struct NowPlayingView: View {
                 )
             }
             .offset(y: max(0, dismissDragY))
-            .gesture(
-                DragGesture(minimumDistance: 24)
-                    .onChanged { val in
-                        if activePanel == .player && val.translation.height > 0 && abs(val.translation.height) > abs(val.translation.width) * 1.3 {
-                            dismissDragY = val.translation.height * 0.65
-                        }
-                    }
-                    .onEnded { val in
-                        if activePanel == .player && val.translation.height > 105 {
-                            dismiss()
-                        } else {
-                            withAnimation(.spring(response: 0.3, dampingFraction: 0.82)) {
-                                dismissDragY = 0
-                            }
-                        }
-                    }
-            )
         }
         .preferredColorScheme(.dark)
         .onAppear {
@@ -730,16 +730,16 @@ struct NowPlayingView: View {
     }
 }
 
-// MARK: - True Aeri 60fps Karaoke Lyrics Renderer (`karaoke.rs` inspired)
+// MARK: - True Interactive Apple Music / Spotify Synced Lyrics View
 
 private struct AeriKaraokeLyricsView: View {
     @EnvironmentObject private var coordinator: AppCoordinator
     let width: CGFloat
     let blurEnabled: Bool
 
-    @State private var isUserBrowsing: Bool = false
-    @State private var browseResumeTask: Task<Void, Never>?
+    @State private var clockMs: Int = 0
     @State private var lastScrolledIndex: Int = -1
+    @State private var isUserBrowsing: Bool = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -778,10 +778,10 @@ private struct AeriKaraokeLyricsView: View {
             .padding(.horizontal, 20)
             .padding(.vertical, 8)
 
-            // Compact timing fine-tuner (exact Aeri Desktop `Timing < 0.0s >` control for MV intros)
+            // Compact timing fine-tuner (for MV intros) + tap-to-seek hint
             if let payload = coordinator.currentLyrics, !payload.synced.isEmpty {
                 HStack(spacing: 10) {
-                    Text("Đồng bộ lời")
+                    Text("Chạm câu bất kỳ để tua tới")
                         .font(AeriFont.medium(11.5))
                         .foregroundStyle(.white.opacity(0.5))
                     Spacer()
@@ -827,27 +827,39 @@ private struct AeriKaraokeLyricsView: View {
                 VStack(spacing: 12) {
                     Spacer()
                     ProgressView().tint(.white)
-                    Text("Đang tìm lời bài hát...")
+                    Text("Đang tìm lời bài hát đồng bộ...")
                         .font(AeriFont.medium(14))
                         .foregroundStyle(.white.opacity(0.65))
                     Spacer()
                 }
             } else if let payload = coordinator.currentLyrics, !payload.synced.isEmpty {
-                TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !coordinator.activeIsPlaying)) { context in
-                    let leadMs: Int = payload.isWordSynced ? 120 : 80
-                    let clockMs = Int(coordinator.livePositionMs(at: context.date)) + leadMs + coordinator.lyricsOffsetMs
-                    let activeIdx = payload.synced.lastIndex(where: { $0.timeMs <= clockMs }) ?? -1
+                // Keep ScrollViewReader completely OUTSIDE any TimelineView so Button taps & scrolling NEVER get cancelled!
+                let activeIdx = payload.synced.lastIndex(where: { $0.timeMs <= clockMs }) ?? -1
 
-                    ScrollViewReader { proxy in
-                        ScrollView(showsIndicators: false) {
-                            LazyVStack(alignment: .leading, spacing: 20) {
-                                Spacer().frame(height: 18)
+                ScrollViewReader { proxy in
+                    ScrollView(showsIndicators: false) {
+                        LazyVStack(alignment: .leading, spacing: 18) {
+                            Spacer().frame(height: 16)
 
-                                ForEach(Array(payload.synced.enumerated()), id: \.offset) { idx, line in
-                                    let dist = activeIdx >= 0 ? abs(idx - activeIdx) : idx
-                                    let isActive = (idx == activeIdx)
-                                    let isPast = (activeIdx >= 0 && idx < activeIdx)
+                            ForEach(Array(payload.synced.enumerated()), id: \.offset) { idx, line in
+                                let dist = activeIdx >= 0 ? abs(idx - activeIdx) : idx
+                                let isActive = (idx == activeIdx)
+                                let isPast = (activeIdx >= 0 && idx < activeIdx)
 
+                                Button {
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    isUserBrowsing = false
+                                    let targetMs = Int64(max(0, line.timeMs - coordinator.lyricsOffsetMs))
+                                    clockMs = line.timeMs + 10
+                                    coordinator.seek(toMs: targetMs)
+                                    if !coordinator.activeIsPlaying {
+                                        coordinator.togglePlayPause()
+                                    }
+                                    lastScrolledIndex = idx
+                                    withAnimation(.easeInOut(duration: 0.35)) {
+                                        proxy.scrollTo(idx, anchor: UnitPoint(x: 0.5, y: 0.34))
+                                    }
+                                } label: {
                                     AeriLyricRow(
                                         line: line,
                                         clockMs: clockMs,
@@ -856,70 +868,84 @@ private struct AeriKaraokeLyricsView: View {
                                         distance: dist,
                                         blurEnabled: blurEnabled && !isUserBrowsing
                                     )
-                                    .id(idx)
-                                    .onTapGesture {
-                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                        isUserBrowsing = false
-                                        coordinator.seek(toMs: Int64(max(0, line.timeMs - coordinator.lyricsOffsetMs)))
-                                    }
+                                    .padding(.vertical, 4)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .contentShape(Rectangle())
                                 }
+                                .buttonStyle(AeriLyricTapStyle())
+                                .id(idx)
+                            }
 
-                                Text("Nguồn: \(payload.source)")
-                                    .font(AeriFont.regular(11.5))
-                                    .foregroundStyle(.white.opacity(0.32))
-                                    .padding(.top, 20)
+                            Text("Nguồn: \(payload.source)")
+                                .font(AeriFont.regular(11.5))
+                                .foregroundStyle(.white.opacity(0.32))
+                                .padding(.top, 20)
 
-                                Spacer().frame(height: 120)
-                            }
-                            .padding(.horizontal, 24)
-                            .frame(width: width, alignment: .leading)
+                            Spacer().frame(height: 120)
                         }
-                        .simultaneousGesture(
-                            DragGesture(minimumDistance: 12).onChanged { _ in
-                                isUserBrowsing = true
-                                browseResumeTask?.cancel()
-                                browseResumeTask = Task {
-                                    try? await Task.sleep(nanoseconds: 4_500_000_000)
-                                    guard !Task.isCancelled else { return }
-                                    isUserBrowsing = false
-                                }
-                            }
-                        )
-                        .onChange(of: activeIdx) { _, newIdx in
-                            guard newIdx >= 0, newIdx != lastScrolledIndex, !isUserBrowsing else { return }
-                            lastScrolledIndex = newIdx
-                            withAnimation(.easeInOut(duration: 0.45)) {
-                                proxy.scrollTo(newIdx, anchor: UnitPoint(x: 0.5, y: 0.34))
-                            }
+                        .padding(.horizontal, 24)
+                        .frame(width: width, alignment: .leading)
+                    }
+                    .onChange(of: activeIdx) { _, newIdx in
+                        guard newIdx >= 0, newIdx != lastScrolledIndex, !isUserBrowsing else { return }
+                        lastScrolledIndex = newIdx
+                        withAnimation(.easeInOut(duration: 0.42)) {
+                            proxy.scrollTo(newIdx, anchor: UnitPoint(x: 0.5, y: 0.34))
                         }
-                        .onAppear {
-                            if activeIdx >= 0 {
-                                lastScrolledIndex = activeIdx
-                                proxy.scrollTo(activeIdx, anchor: UnitPoint(x: 0.5, y: 0.34))
-                            }
+                    }
+                    .onAppear {
+                        syncClockNow(payload: payload)
+                        let initial = payload.synced.lastIndex(where: { $0.timeMs <= clockMs }) ?? -1
+                        if initial >= 0 {
+                            lastScrolledIndex = initial
+                            proxy.scrollTo(initial, anchor: UnitPoint(x: 0.5, y: 0.34))
                         }
+                    }
+                }
+                .onChange(of: coordinator.activePositionMs) { _, _ in
+                    syncClockNow(payload: payload)
+                }
+                .task(id: "\(coordinator.activeTrack?.id ?? "")|\(coordinator.activeIsPlaying)|\(coordinator.lyricsOffsetMs)") {
+                    syncClockNow(payload: payload)
+                    let tickNs: UInt64 = payload.isWordSynced ? 50_000_000 : 100_000_000
+                    while !Task.isCancelled {
+                        syncClockNow(payload: payload)
+                        if !coordinator.activeIsPlaying { break }
+                        try? await Task.sleep(nanoseconds: tickNs)
                     }
                 }
             } else if let plain = coordinator.currentLyrics?.plain, !plain.isEmpty {
                 ScrollView(showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 14) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "text.alignleft")
+                                .font(.system(size: 11.5))
+                            Text("Bài này hiện chỉ có lời dạng văn bản (chưa có mốc thời gian chạy)")
+                                .font(AeriFont.medium(12))
+                        }
+                        .foregroundStyle(.white.opacity(0.55))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(Color.white.opacity(0.08))
+                        .clipShape(Capsule())
+
                         Text(plain)
                             .font(AeriFont.semibold(19))
-                            .foregroundStyle(.white.opacity(0.84))
+                            .foregroundStyle(.white.opacity(0.86))
                             .lineSpacing(9)
                             .multilineTextAlignment(.leading)
                             .fixedSize(horizontal: false, vertical: true)
                             .frame(maxWidth: .infinity, alignment: .leading)
 
                         if let src = coordinator.currentLyrics?.source {
-                            Text("Nguồn lời bài hát: \(src)")
+                            Text("Nguồn: \(src)")
                                 .font(AeriFont.regular(11.5))
                                 .foregroundStyle(.white.opacity(0.35))
                                 .padding(.top, 12)
                         }
                     }
                     .padding(.horizontal, 24)
-                    .padding(.vertical, 24)
+                    .padding(.vertical, 20)
                     .frame(width: width, alignment: .leading)
                 }
             } else {
@@ -935,6 +961,25 @@ private struct AeriKaraokeLyricsView: View {
                 }
             }
         }
+    }
+
+    private func syncClockNow(payload: LyricsPayload) {
+        let leadMs = payload.isWordSynced ? 120 : 80
+        clockMs = Int(coordinator.livePositionMs()) + leadMs + coordinator.lyricsOffsetMs
+    }
+}
+
+/// Subtle tactile press feedback when tapping any synced lyric line to seek.
+private struct AeriLyricTapStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .padding(.horizontal, 6)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(configuration.isPressed ? Color.white.opacity(0.12) : Color.clear)
+            )
+            .padding(.horizontal, -6)
+            .animation(.easeOut(duration: 0.14), value: configuration.isPressed)
     }
 }
 

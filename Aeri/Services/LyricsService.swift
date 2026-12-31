@@ -92,10 +92,11 @@ actor LyricsService {
         return nil
     }
 
-    // MARK: - Tier 2: LRCLib Smart Multi-Query Search
+    // MARK: - Tier 2: LRCLib Smart Multi-Query Search (Vietnamese & Global)
 
     private func fetchLRCLib(title: String, artist: String, durationSec: Int?, songMs: Int) async -> LyricsPayload? {
         guard !title.isEmpty else { return nil }
+        let bareTitle = stripAllParentheses(title)
 
         // A) Direct exact match
         var getComps = URLComponents(string: "https://lrclib.net/api/get")
@@ -111,29 +112,41 @@ actor LyricsService {
             return exact
         }
 
-        // B) Structured search: track_name + artist_name
+        // B) Progressive search waterfall: clean+artist -> bare+artist -> clean only -> bare only
         var queries: [[URLQueryItem]] = []
         if !artist.isEmpty {
-            queries.append([
-                URLQueryItem(name: "track_name", value: title),
-                URLQueryItem(name: "artist_name", value: artist),
-            ])
             queries.append([URLQueryItem(name: "q", value: "\(title) \(artist)")])
+            if bareTitle != title && !bareTitle.isEmpty {
+                queries.append([URLQueryItem(name: "q", value: "\(bareTitle) \(artist)")])
+            }
         }
-        // C) Bare title fallback (handles Vietnamese artist spelling differences like "Son Tung" vs "Sơn Tùng")
         queries.append([URLQueryItem(name: "q", value: title)])
+        if bareTitle != title && !bareTitle.isEmpty {
+            queries.append([URLQueryItem(name: "q", value: bareTitle)])
+        }
 
         var bestPlain: LyricsPayload? = nil
+        var fallbackSynced: LyricsPayload? = nil
         for qItems in queries {
             var comps = URLComponents(string: "https://lrclib.net/api/search")
             comps?.queryItems = qItems
             guard let url = comps?.url else { continue }
-            if let hit = await requestLRCLibSearch(url: url, expectedArtist: artist, expectedDurationSec: durationSec, songMs: songMs) {
-                if !hit.synced.isEmpty { return hit }
-                if bestPlain == nil { bestPlain = hit }
+            if let result = await requestLRCLibSearch(
+                url: url,
+                expectedTitle: bareTitle.isEmpty ? title : bareTitle,
+                expectedArtist: artist,
+                expectedDurationSec: durationSec,
+                songMs: songMs
+            ) {
+                if !result.payload.synced.isEmpty {
+                    if result.isCloseDuration { return result.payload }
+                    if fallbackSynced == nil { fallbackSynced = result.payload }
+                } else if bestPlain == nil {
+                    bestPlain = result.payload
+                }
             }
         }
-        return bestPlain
+        return fallbackSynced ?? bestPlain
     }
 
     private func requestLRCLibOne(url: URL, songMs: Int) async -> LyricsPayload? {
@@ -155,7 +168,13 @@ actor LyricsService {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private func requestLRCLibSearch(url: URL, expectedArtist: String, expectedDurationSec: Int?, songMs: Int) async -> LyricsPayload? {
+    private func requestLRCLibSearch(
+        url: URL,
+        expectedTitle: String,
+        expectedArtist: String,
+        expectedDurationSec: Int?,
+        songMs: Int
+    ) async -> (payload: LyricsPayload, isCloseDuration: Bool)? {
         var req = URLRequest(url: url)
         req.setValue("AeriIOS/1.2 (https://github.com/grapedjuice/aeri)", forHTTPHeaderField: "User-Agent")
         req.timeoutInterval = 8
@@ -166,30 +185,39 @@ actor LyricsService {
             return nil
         }
 
+        let wantTitle = foldForCompare(expectedTitle)
         let wantArtist = foldForCompare(expectedArtist)
         let syncedHits = list.filter { ($0["syncedLyrics"] as? String)?.isEmpty == false }
+
         if !syncedHits.isEmpty {
-            let scored: [([String: Any], Double, Double)] = syncedHits.map { item in
+            let scored: [([String: Any], Double, Double, Bool)] = syncedHits.map { item in
                 let durDiff: Double
                 if let expected = expectedDurationSec, expected > 0 {
                     let candDur = (item["duration"] as? NSNumber)?.doubleValue ?? 0
-                    durDiff = candDur > 0 ? abs(candDur - Double(expected)) : 20.0
+                    durDiff = candDur > 0 ? abs(candDur - Double(expected)) : 25.0
                 } else {
                     durDiff = 0.0
                 }
+                let candTitle = foldForCompare((item["trackName"] as? String) ?? "")
                 let candArtist = foldForCompare((item["artistName"] as? String) ?? "")
-                let artistBonus: Double = (!wantArtist.isEmpty && (candArtist.contains(wantArtist) || wantArtist.contains(candArtist))) ? 0.0 : 12.0
-                return (item, durDiff + artistBonus, durDiff)
+                let titleMatch = !wantTitle.isEmpty && (candTitle.contains(wantTitle) || wantTitle.contains(candTitle))
+                let artistMatch = !wantArtist.isEmpty && (candArtist.contains(wantArtist) || wantArtist.contains(candArtist))
+                let penalty = (titleMatch ? 0.0 : 25.0) + (artistMatch ? 0.0 : 12.0)
+                return (item, durDiff + penalty, durDiff, titleMatch)
             }.sorted { $0.1 < $1.1 }
 
-            if let best = scored.first {
-                // Reject synced hits whose duration differs wildly (> 10s) to avoid mismatched live/MV timing
-                if expectedDurationSec == nil || expectedDurationSec == 0 || best.2 <= 10.0 {
-                    return decodeLrcJson(best.0, songMs: songMs)
+            if let best = scored.first, let decoded = decodeLrcJson(best.0, songMs: songMs) {
+                let isClose = (expectedDurationSec == nil || expectedDurationSec == 0 || best.2 <= 12.0)
+                if isClose || best.3 {
+                    return (decoded, isClose)
                 }
             }
         }
-        return decodeLrcJson(list[0], songMs: songMs)
+
+        if let plain = decodeLrcJson(list[0], songMs: songMs) {
+            return (plain, false)
+        }
+        return nil
     }
 
     private func decodeLrcJson(_ json: [String: Any], songMs: Int) -> LyricsPayload? {
@@ -202,25 +230,42 @@ actor LyricsService {
         return LyricsPayload(synced: finalized, plain: plain, source: "LRCLib", isWordSynced: hasWords)
     }
 
-    // MARK: - Title & Artist Normalization
+    // MARK: - Title & Artist Normalization (Vietnamese + English YouTube Music titles)
 
     private func stripTitleNoise(_ s: String) -> String {
         var out = s
-        // Strip "| OFFICIAL MUSIC VIDEO", "- Official MV", etc.
-        if let pipe = out.range(of: "\\s*[|\\-–—]\\s*(?:official|mv|music\\s+video|lyric|audio|visualizer|live|full\\s+hd).*$", options: [.regularExpression, .caseInsensitive]) {
+        // Strip "| OFFICIAL MUSIC VIDEO", "- Official M/V", etc.
+        if let pipe = out.range(of: "\\s*[|\\-–—]\\s*(?:official|m/?v|music\\s+video|lyric|audio|visualizer|live|full\\s+hd).*$", options: [.regularExpression, .caseInsensitive]) {
             out.removeSubrange(pipe)
         }
-        // Strip parenthetical/bracket tags
+        // Strip Vietnamese "(cùng với ...)", "(với ...)" and English "(feat. ...)", "(M/V)", "(Official ...)"
         out = out.replacingOccurrences(
-            of: "\\s*[\\(\\[](?:official|audio|video|lyrics?|mv|hd|4k|visualizer|prod\\.?[^\\)\\]]*|feat\\.?[^\\)\\]]*|ft\\.?[^\\)\\]]*)[\\)\\]]",
+            of: "\\s*[\\(\\[](?:cùng\\s+với|với|official|audio|video|lyrics?|m/?v|hd|4k|visualizer|prod\\.?|feat\\.?|ft\\.?)[^\\)\\]]*[\\)\\]]",
+            with: "",
+            options: [.regularExpression, .caseInsensitive]
+        )
+        // Strip unparenthesized " ft. ..." / " feat. ..."
+        out = out.replacingOccurrences(
+            of: "\\s+(?:ft\\.?|feat\\.?)\\s+.*$",
             with: "",
             options: [.regularExpression, .caseInsensitive]
         )
         return out.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private func stripAllParentheses(_ s: String) -> String {
+        s.replacingOccurrences(of: "\\s*[\\(\\[][^\\)\\]]*[\\)\\]]", with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     private func stripArtistNoise(_ s: String) -> String {
-        var out = s.components(separatedBy: CharacterSet(charactersIn: ",&•")).first ?? s
+        var out = s
+        // Split Vietnamese " và " and standard separators before taking primary artist
+        for sep in [" và ", " & ", " x ", " ft. ", " feat. ", ",", "•"] {
+            if let r = out.range(of: sep, options: .caseInsensitive) {
+                out = String(out[..<r.lowerBound])
+            }
+        }
         out = out.replacingOccurrences(of: "\\s*-\\s*Topic$", with: "", options: [.regularExpression, .caseInsensitive])
         out = out.replacingOccurrences(of: "\\s*Official$", with: "", options: [.regularExpression, .caseInsensitive])
         return out.trimmingCharacters(in: .whitespacesAndNewlines)
