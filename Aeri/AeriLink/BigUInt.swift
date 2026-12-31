@@ -34,7 +34,7 @@ struct BigUInt: Equatable, Comparable, Sendable {
             bytes.removeFirst()
         }
         if bytes.isEmpty {
-            self.limbs = []
+            self.init(limbs: [])
             return
         }
         var result: [UInt32] = []
