@@ -150,7 +150,7 @@ jobs:
           else
             gh release create "$TAG" "$IPA" \
               --title "Aeri iOS ${TAG}" \
-              --notes "Aeri iOS ${TAG}: Tự động phục hồi bộ phát âm thanh nội bộ sau khi khoá màn hình / chạy nền iOS (không còn cần tắt hoàn toàn app mới phát tiếp được), hỗ trợ bấm phát lại ngay từ Màn hình khoá & Trung tâm điều khiển, giữ tác vụ nền khi chuyển bài, và tự phục hồi khi kết nối bị treo hoặc reset dịch vụ âm thanh."
+              --notes "Aeri iOS ${TAG}: Sửa triệt để lỗi nhạc tự dừng giữa bài (~1:00-1:09) do YouTube chặn luồng IOS sau 1 MB — chuyển sang bộ giải luồng VISIONOS + IOS_PRODUCER giống hệt Aeri PC (phát trọn 100% bài và tua tự do sau khi chuyển từ PC sang iPhone), bổ sung tự chuyển dự phòng sang HLS thuần âm thanh 234 nếu nhà mạng bị chặn 403, chọn đúng bản âm thanh gốc cho video lồng tiếng, và tải Offline trọn vẹn không bị cắt cụt."
           fi
 
           python3 scripts/update-feed.py "$VER" "$DATE" "$DL_URL" "$SIZE" "$ICON_URL"

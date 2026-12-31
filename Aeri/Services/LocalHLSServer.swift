@@ -235,6 +235,9 @@ enum LocalHLSServerError: LocalizedError {
 /// Callback that resolves a fresh YouTube `itag 140` URL if Google drops or 403s the active stream mid-song.
 typealias StreamURLRefresher = @Sendable () async throws -> (url: URL, userAgent: String)
 
+/// Callback invoked once when YouTube refuses byte-range requests (HTTP 403/410) even after URL refresh.
+typealias StreamRefusalHandler = @Sendable () -> Void
+
 /// Per-track unthrottled `&range=` segment fetcher with 2-segment lookahead prefetch,
 /// request deduplication, 4x retry backoff, and live URL refresh (modeled after Aeri Desktop `stream.rs`).
 private actor OnlineDashProxySession {
@@ -244,6 +247,7 @@ private actor OnlineDashProxySession {
     private let initLength: Int64
     private let segments: [DashSegment]
     private let urlRefresher: StreamURLRefresher?
+    private let onStreamRefused: StreamRefusalHandler?
 
     private var initCache: Data?
     private var segCache: [Int: Data] = [:]
@@ -251,6 +255,7 @@ private actor OnlineDashProxySession {
     private var inFlight: [Int: Task<Data, Error>] = [:]
     private var initTask: Task<Data, Error>?
     private var refreshCount: Int = 0
+    private var didNotifyRefusal: Bool = false
 
     private let maxCachedSegments = 6
     private let urlSession: URLSession
@@ -261,7 +266,8 @@ private actor OnlineDashProxySession {
         initOffset: Int64,
         initLength: Int64,
         segments: [DashSegment],
-        urlRefresher: StreamURLRefresher?
+        urlRefresher: StreamURLRefresher?,
+        onStreamRefused: StreamRefusalHandler? = nil
     ) {
         self.mediaURL = mediaURL
         self.userAgent = userAgent
@@ -269,6 +275,7 @@ private actor OnlineDashProxySession {
         self.initLength = initLength
         self.segments = segments
         self.urlRefresher = urlRefresher
+        self.onStreamRefused = onStreamRefused
 
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 14
@@ -383,13 +390,20 @@ private actor OnlineDashProxySession {
                     if (200...299).contains(http.statusCode) && !data.isEmpty {
                         return data
                     }
-                    if (http.statusCode == 403 || http.statusCode == 410) && refreshCount < 2, let refresher = urlRefresher {
-                        refreshCount += 1
-                        if let fresh = try? await refresher() {
-                            mediaURL = fresh.url
-                            userAgent = fresh.userAgent
-                            continue
+                    if http.statusCode == 403 || http.statusCode == 410 {
+                        if refreshCount < 1, let refresher = urlRefresher {
+                            refreshCount += 1
+                            if let fresh = try? await refresher() {
+                                mediaURL = fresh.url
+                                userAgent = fresh.userAgent
+                                continue
+                            }
                         }
+                        if !didNotifyRefusal {
+                            didNotifyRefusal = true
+                            onStreamRefused?()
+                        }
+                        throw URLError(.noPermissionsToReadFile)
                     }
                     lastError = URLError(.badServerResponse)
                 } else if !data.isEmpty {
@@ -521,7 +535,8 @@ final class LocalHLSServer: @unchecked Sendable {
         initOffset: Int64,
         initLength: Int64,
         segments: [DashSegment],
-        urlRefresher: StreamURLRefresher? = nil
+        urlRefresher: StreamURLRefresher? = nil,
+        onStreamRefused: StreamRefusalHandler? = nil
     ) async throws -> URL {
         let port = try await ensureHealthyPort()
         let token = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
@@ -533,7 +548,8 @@ final class LocalHLSServer: @unchecked Sendable {
             initOffset: initOffset,
             initLength: initLength,
             segments: segments,
-            urlRefresher: urlRefresher
+            urlRefresher: urlRefresher,
+            onStreamRefused: onStreamRefused
         )
 
         queue.sync {

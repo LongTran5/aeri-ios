@@ -186,6 +186,26 @@ Task {
             throw NSError(domain: "Verify", code: 15, userInfo: [NSLocalizedDescriptionKey: "recovered server failed to serve HLS m3u8: status=\(recHttp?.statusCode ?? -1)"])
         }
         print("SELF-HEALING LOCAL HLS SERVER PASSED: epoch \(healthy.epoch) -> \(recovered.epoch), recovered HLS HTTP 200!")
+
+        // 6. Verify registerOnlineDashStream + onStreamRefused callback parameter registers valid proxied HLS playlist
+        let proxiedURL = try await LocalHLSServer.shared.registerOnlineDashStream(
+            mediaURL: URL(string: "https://example.invalid/videoplayback?itag=140")!,
+            userAgent: "AeriTest/1.0",
+            initOffset: 0,
+            initLength: layout.initLength,
+            segments: layout.segments,
+            urlRefresher: {
+                (URL(string: "https://example.invalid/refreshed")!, "AeriTest/1.0")
+            },
+            onStreamRefused: {}
+        )
+        let (pxData, pxResp) = try await URLSession.shared.data(from: proxiedURL)
+        let pxHttp = pxResp as? HTTPURLResponse
+        let pxText = String(data: pxData, encoding: .utf8) ?? ""
+        if pxHttp?.statusCode != 200 || !pxText.contains("/seg/") || !pxText.contains(".m4s") {
+            throw NSError(domain: "Verify", code: 16, userInfo: [NSLocalizedDescriptionKey: "registerOnlineDashStream m3u8 check failed: status=\(pxHttp?.statusCode ?? -1)"])
+        }
+        print("PROXIED ONLINE DASH + REFUSAL HOOK REGISTERED PASSED: HTTP 200!")
     } catch {
         state.failure = error.localizedDescription
     }

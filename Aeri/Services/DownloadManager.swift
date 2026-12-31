@@ -82,14 +82,41 @@ final class DownloadManager: ObservableObject {
         defer { downloadingIds.remove(track.id) }
 
         do {
-            let resolved = try await YouTubeMusicService.shared.resolveAudioStream(videoId: track.id)
+            let resolved = try await YouTubeMusicService.shared.resolveAudioStream(
+                videoId: track.id,
+                forceRefresh: false,
+                preferProgressive: true
+            )
             guard !resolved.isNativeHLS else { return false }
-            var req = URLRequest(url: resolved.url)
+
+            let downloadURL: URL
+            if let contentLen = resolved.contentLength, contentLen > 0,
+               let host = resolved.url.host?.lowercased(), host.contains("googlevideo.com") {
+                let raw = resolved.url.absoluteString
+                let sep = raw.contains("?") ? "&" : "?"
+                downloadURL = URL(string: "\(raw)\(sep)range=0-\(contentLen - 1)") ?? resolved.url
+            } else {
+                downloadURL = resolved.url
+            }
+
+            var req = URLRequest(url: downloadURL)
             req.setValue(resolved.userAgent, forHTTPHeaderField: "User-Agent")
             req.timeoutInterval = 120
 
             let (tempURL, response) = try await URLSession.shared.download(for: req)
             if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                try? FileManager.default.removeItem(at: tempURL)
+                return false
+            }
+
+            let downloadedSize = (try? FileManager.default.attributesOfItem(atPath: tempURL.path)[.size] as? Int64) ?? 0
+            if downloadedSize <= 0 {
+                try? FileManager.default.removeItem(at: tempURL)
+                return false
+            }
+            if let expected = resolved.contentLength, expected > 0,
+               downloadedSize < Int64(Double(expected) * 0.98) {
+                try? FileManager.default.removeItem(at: tempURL)
                 return false
             }
 
@@ -98,7 +125,7 @@ final class DownloadManager: ObservableObject {
             try? FileManager.default.removeItem(at: destAudio)
             try FileManager.default.moveItem(at: tempURL, to: destAudio)
 
-            var totalSize: Int64 = (try? FileManager.default.attributesOfItem(atPath: destAudio.path)[.size] as? Int64) ?? 0
+            var totalSize: Int64 = (try? FileManager.default.attributesOfItem(atPath: destAudio.path)[.size] as? Int64) ?? downloadedSize
 
             // Optional artwork cache
             var artName: String? = nil

@@ -109,7 +109,8 @@ actor YouTubeMusicService {
 
     private static let authKey = "aeri_ytm_auth_session_v1"
     private let webUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
-    private let iosUA = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)"
+    private let visionOSUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
+    private let iosProducerUA = "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
     private let androidMusicUA = "com.google.android.apps.youtube.music/9.50.51 (Linux; U; Android 14) gzip"
     private let origin = "https://music.youtube.com"
     private let webRemixVersion = "1.20261006.10.00"
@@ -117,6 +118,8 @@ actor YouTubeMusicService {
 
     private var authSession: YouTubeAuthSession?
     private var anonymousVisitorData: String?
+    private var visitorDataFetchedAt: Date = .distantPast
+    private var progressiveRefusedUntil: Date = .distantPast
     private var streamCache: [String: ResolvedStream] = [:]
 
     init() {
@@ -705,22 +708,97 @@ actor YouTubeMusicService {
         _ = try? await ytmPost(endpoint: endpoint, body: ["target": ["videoId": videoId]])
     }
 
-    // MARK: - Direct High-Bitrate M4A Audio Stream Resolver
+    // MARK: - Direct High-Bitrate M4A Audio Stream Resolver (VISIONOS + IOS_PRODUCER + HLS-234)
 
-    func resolveAudioStream(videoId: String, forceRefresh: Bool = false) async throws -> ResolvedStream {
+    private struct PlayerClientProfile {
+        let name: String
+        let id: String
+        let version: String
+        let ua: String
+        let deviceModel: String
+        let osName: String
+        let osVersion: String
+    }
+
+    /// Marks YouTube's progressive 1 MiB HTTP 403 cutoff experiment active so subsequent streams
+    /// immediately play via pure audio-only HLS (`GROUP-ID="234"`) for 30 minutes.
+    func markProgressiveRefused() {
+        progressiveRefusedUntil = Date().addingTimeInterval(30 * 60)
+        streamCache.removeAll()
+    }
+
+    private func ensurePlayerVisitorData() async -> String {
+        if let cached = anonymousVisitorData, !cached.isEmpty,
+           Date().timeIntervalSince(visitorDataFetchedAt) < 12 * 3600 {
+            return cached
+        }
+        if let url = URL(string: "https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false") {
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 8
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try? JSONSerialization.data(withJSONObject: [
+                "context": ["client": ["clientName": "WEB", "clientVersion": "2.20250101.00.00"]]
+            ])
+            if let (data, resp) = try? await URLSession.shared.data(for: req),
+               let http = resp as? HTTPURLResponse,
+               (200...299).contains(http.statusCode),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let rc = obj["responseContext"] as? [String: Any],
+               let vis = rc["visitorData"] as? String, !vis.isEmpty {
+                anonymousVisitorData = vis
+                visitorDataFetchedAt = Date()
+                return vis
+            }
+        }
+        return anonymousVisitorData ?? authSession?.visitorData ?? ""
+    }
+
+    func resolveAudioStream(
+        videoId: String,
+        forceRefresh: Bool = false,
+        preferProgressive: Bool = false
+    ) async throws -> ResolvedStream {
         guard Track.isValidVideoId(videoId) else { throw YouTubeMusicError.invalidVideoId }
 
-        if !forceRefresh, let cached = streamCache[videoId], cached.expiresAt > Date() {
+        let wantAudioHLS = (!preferProgressive && Date() < progressiveRefusedUntil)
+        if !forceRefresh,
+           let cached = streamCache[videoId],
+           cached.expiresAt > Date(),
+           (!preferProgressive || !cached.isNativeHLS),
+           (!wantAudioHLS || cached.isNativeHLS) {
             return cached
         }
 
-        let clients: [(name: String, ver: String, ua: String)] = [
-            ("IOS", "20.10.4", iosUA),
-            ("IOS_MUSIC", "7.31", "com.google.ios.youtubemusic/7.31 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)"),
+        let visitorData = await ensurePlayerVisitorData()
+        let profiles = [
+            PlayerClientProfile(
+                name: "VISIONOS",
+                id: "101",
+                version: "1.02",
+                ua: visionOSUA,
+                deviceModel: "RealityDevice17,1",
+                osName: "visionOS",
+                osVersion: "26.5.23O471"
+            ),
+            PlayerClientProfile(
+                name: "IOS_PRODUCER",
+                id: "92",
+                version: "0.147.945",
+                ua: iosProducerUA,
+                deviceModel: "iPhone16,2",
+                osName: "iPhone",
+                osVersion: "18.3.2.22D82"
+            ),
         ]
 
-        for c in clients {
-            if let resolved = try? await fetchPlayerStream(videoId: videoId, clientName: c.name, clientVersion: c.ver, userAgent: c.ua) {
+        for profile in profiles {
+            if let resolved = try? await fetchPlayerStream(
+                videoId: videoId,
+                client: profile,
+                visitorData: visitorData,
+                preferAudioHLS: wantAudioHLS
+            ) {
                 streamCache[videoId] = resolved
                 return resolved
             }
@@ -728,29 +806,44 @@ actor YouTubeMusicService {
         throw YouTubeMusicError.noPlayableStream
     }
 
-    private func fetchPlayerStream(videoId: String, clientName: String, clientVersion: String, userAgent: String) async throws -> ResolvedStream {
+    private func fetchPlayerStream(
+        videoId: String,
+        client: PlayerClientProfile,
+        visitorData: String,
+        preferAudioHLS: Bool
+    ) async throws -> ResolvedStream {
         guard let url = URL(string: "https://www.youtube.com/youtubei/v1/player?prettyPrint=false") else {
             throw YouTubeMusicError.parseFailed
         }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.timeoutInterval = 15
+        req.timeoutInterval = 12
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue(client.ua, forHTTPHeaderField: "User-Agent")
+        req.setValue(client.id, forHTTPHeaderField: "X-YouTube-Client-Name")
+        req.setValue(client.version, forHTTPHeaderField: "X-YouTube-Client-Version")
+        req.setValue("https://www.youtube.com", forHTTPHeaderField: "Origin")
+        if !visitorData.isEmpty {
+            req.setValue(visitorData, forHTTPHeaderField: "X-Goog-Visitor-Id")
+        }
+
+        var clientPayload: [String: Any] = [
+            "clientName": client.name,
+            "clientVersion": client.version,
+            "deviceMake": "Apple",
+            "deviceModel": client.deviceModel,
+            "userAgent": client.ua,
+            "osName": client.osName,
+            "osVersion": client.osVersion,
+            "hl": "en",
+            "gl": "US",
+        ]
+        if !visitorData.isEmpty {
+            clientPayload["visitorData"] = visitorData
+        }
 
         let body: [String: Any] = [
-            "context": [
-                "client": [
-                    "clientName": clientName,
-                    "clientVersion": clientVersion,
-                    "deviceMake": "Apple",
-                    "deviceModel": "iPhone16,2",
-                    "osName": "iPhone",
-                    "osVersion": "18.3.2.22D82",
-                    "hl": "en",
-                    "gl": "US",
-                ]
-            ],
+            "context": ["client": clientPayload],
             "videoId": videoId,
             "contentCheckOk": true,
             "racyCheckOk": true,
@@ -762,6 +855,7 @@ actor YouTubeMusicService {
             throw YouTubeMusicError.httpError(http.statusCode)
         }
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              (json["playabilityStatus"] as? [String: Any])?["status"] as? String == "OK",
               let streamingData = json["streamingData"] as? [String: Any] else {
             throw YouTubeMusicError.noPlayableStream
         }
@@ -773,36 +867,76 @@ actor YouTubeMusicService {
                 return mime.hasPrefix("audio/mp4")
             }
             .sorted { a, b in
+                let aRank = audioTrackPriority(a)
+                let bRank = audioTrackPriority(b)
+                if aRank != bRank { return aRank > bRank }
                 let aItag = (a["itag"] as? NSNumber)?.intValue ?? 0
                 let bItag = (b["itag"] as? NSNumber)?.intValue ?? 0
-                if (aItag == 140) != (bItag == 140) { return aItag == 140 }
-                return ((a["bitrate"] as? NSNumber)?.intValue ?? 0) > ((b["bitrate"] as? NSNumber)?.intValue ?? 0)
+                if aItag != bItag {
+                    let aPref = (aItag == 140) ? 2 : (aItag == 139 ? 1 : 0)
+                    let bPref = (bItag == 140) ? 2 : (bItag == 139 ? 1 : 0)
+                    if aPref != bPref { return aPref > bPref }
+                }
+                let aRate = (a["averageBitrate"] as? NSNumber)?.intValue ?? (a["bitrate"] as? NSNumber)?.intValue ?? 0
+                let bRate = (b["averageBitrate"] as? NSNumber)?.intValue ?? (b["bitrate"] as? NSNumber)?.intValue ?? 0
+                return aRate > bRate
             }
 
         let audioConfig = (json["playerConfig"] as? [String: Any])?["audioConfig"] as? [String: Any]
-        let perceptualLoudness = (audioConfig?["perceptualLoudnessDb"] as? NSNumber)?.doubleValue
-        let formatLoudnessOffset: Double? = perceptualLoudness.map { $0 - (-14.0) }
+        let trackLoudness = (audioConfig?["trackAbsoluteLoudnessLkfs"] as? NSNumber)?.doubleValue
+            ?? (audioConfig?["perceptualLoudnessDb"] as? NSNumber)?.doubleValue
+        let targetLoudness = (audioConfig?["loudnessTargetLkfs"] as? NSNumber)?.doubleValue ?? -14.0
+        let formatLoudnessOffset: Double? = trackLoudness.map { $0 - targetLoudness }
 
-        if let best = mp4Audios.first, let rawUrl = best["url"] as? String, let streamUrl = URL(string: rawUrl) {
-            let loudness = (best["loudnessDb"] as? NSNumber)?.doubleValue ?? formatLoudnessOffset
+        let best = mp4Audios.first
+        let preferredAudioTrackId = (best?["audioTrack"] as? [String: Any])?["id"] as? String
+        let formatLoudness = (best?["loudnessDb"] as? NSNumber)?.doubleValue ?? formatLoudnessOffset
+        let hlsMasterURL = (streamingData["hlsManifestUrl"] as? String).flatMap(URL.init(string:))
+
+        if preferAudioHLS, let hlsMasterURL {
+            let audioHLS = await extractAudioOnlyHLSURL(
+                from: hlsMasterURL,
+                preferredTrackId: preferredAudioTrackId,
+                userAgent: client.ua
+            ) ?? hlsMasterURL
+            return ResolvedStream(
+                url: audioHLS,
+                userAgent: client.ua,
+                bitrate: (best?["averageBitrate"] as? NSNumber)?.intValue ?? (best?["bitrate"] as? NSNumber)?.intValue ?? 128_000,
+                expiresAt: Date().addingTimeInterval(60 * 60),
+                initRange: nil,
+                indexRange: nil,
+                contentLength: nil,
+                durationMs: best.flatMap { parseInt64($0["approxDurationMs"]) },
+                loudnessDb: formatLoudness,
+                isNativeHLS: true
+            )
+        }
+
+        if let best, let rawUrl = best["url"] as? String, let streamUrl = URL(string: rawUrl) {
             return ResolvedStream(
                 url: streamUrl,
-                userAgent: userAgent,
-                bitrate: (best["bitrate"] as? NSNumber)?.intValue ?? 128_000,
+                userAgent: client.ua,
+                bitrate: (best["averageBitrate"] as? NSNumber)?.intValue ?? (best["bitrate"] as? NSNumber)?.intValue ?? 128_000,
                 expiresAt: Date().addingTimeInterval(90 * 60),
                 initRange: parseByteRange(best["initRange"]),
                 indexRange: parseByteRange(best["indexRange"]),
                 contentLength: parseInt64(best["contentLength"]),
                 durationMs: parseInt64(best["approxDurationMs"]),
-                loudnessDb: loudness,
+                loudnessDb: formatLoudness,
                 isNativeHLS: false
             )
         }
 
-        if let hlsStr = streamingData["hlsManifestUrl"] as? String, let hlsUrl = URL(string: hlsStr) {
+        if let hlsMasterURL {
+            let audioHLS = await extractAudioOnlyHLSURL(
+                from: hlsMasterURL,
+                preferredTrackId: preferredAudioTrackId,
+                userAgent: client.ua
+            ) ?? hlsMasterURL
             return ResolvedStream(
-                url: hlsUrl,
-                userAgent: userAgent,
+                url: audioHLS,
+                userAgent: client.ua,
                 bitrate: 128_000,
                 expiresAt: Date().addingTimeInterval(60 * 60),
                 initRange: nil,
@@ -814,6 +948,74 @@ actor YouTubeMusicService {
             )
         }
         throw YouTubeMusicError.noPlayableStream
+    }
+
+    private func audioTrackPriority(_ f: [String: Any]) -> Int {
+        if let xtags = f["xtags"] as? String, isOriginalAudioTrack(xtags) {
+            return 2
+        }
+        if (f["audioTrack"] as? [String: Any])?["audioIsDefault"] as? Bool == true {
+            return 1
+        }
+        return 0
+    }
+
+    private func isOriginalAudioTrack(_ xtags: String) -> Bool {
+        var b64 = xtags
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let rem = b64.count % 4
+        if rem > 0 { b64 += String(repeating: "=", count: 4 - rem) }
+        guard let decoded = Data(base64Encoded: b64) else { return false }
+        let needle = Data([0x05, 0x61, 0x63, 0x6F, 0x6E, 0x74, 0x12, 0x08, 0x6F, 0x72, 0x69, 0x67, 0x69, 0x6E, 0x61, 0x6C])
+        return decoded.range(of: needle) != nil
+    }
+
+    private func extractAttribute(_ attrName: String, from line: String) -> String? {
+        let marker = "\(attrName)=\""
+        guard let startRange = line.range(of: marker) else { return nil }
+        let after = line[startRange.upperBound...]
+        guard let endIdx = after.firstIndex(of: "\"") else { return nil }
+        let value = String(after[..<endIdx])
+        return value.isEmpty ? nil : value
+    }
+
+    private func extractAudioOnlyHLSURL(from masterURL: URL, preferredTrackId: String?, userAgent: String) async -> URL? {
+        var req = URLRequest(url: masterURL)
+        req.timeoutInterval = 10
+        req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              let text = String(data: data, encoding: .utf8) else {
+            return nil
+        }
+
+        let lines = text.components(separatedBy: .newlines)
+        for groupId in ["234", "233"] {
+            let groupMarker = "GROUP-ID=\"\(groupId)\""
+            let matches = lines.filter { line in
+                line.hasPrefix("#EXT-X-MEDIA:")
+                    && line.contains("TYPE=AUDIO")
+                    && line.contains(groupMarker)
+                    && line.contains("URI=\"")
+            }
+            if matches.isEmpty { continue }
+
+            var chosen: String?
+            if let preferredTrackId, !preferredTrackId.isEmpty {
+                let wanted = "YT-EXT-AUDIO-CONTENT-ID=\"\(preferredTrackId)\""
+                chosen = matches.first { $0.contains(wanted) }
+            }
+            if chosen == nil {
+                chosen = matches.first { $0.contains("DEFAULT=YES") } ?? matches.first
+            }
+            if let line = chosen, let uriStr = extractAttribute("URI", from: line),
+               let url = URL(string: uriStr, relativeTo: masterURL)?.absoluteURL {
+                return url
+            }
+        }
+        return nil
     }
 
     func fetchSidxData(for stream: ResolvedStream) async throws -> Data? {

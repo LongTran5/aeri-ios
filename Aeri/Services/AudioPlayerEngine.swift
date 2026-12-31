@@ -570,7 +570,7 @@ final class AudioPlayerEngine: ObservableObject {
         let isOffline: Bool
     }
 
-    private func resolvePlayableMedia(for track: Track, forceRefresh: Bool) async throws -> PlayableMedia {
+    private func resolvePlayableMedia(for track: Track, forceRefresh: Bool, isPreload: Bool = false) async throws -> PlayableMedia {
         if let localURL = DownloadManager.shared.localAudioURL(for: track.id) {
             if let layout = DashSidxParser.parseLocalFile(at: localURL) {
                 let hlsURL = (try? await LocalHLSServer.shared.registerLocalDashFile(fileURL: localURL, layout: layout)) ?? localURL
@@ -601,9 +601,19 @@ final class AudioPlayerEngine: ObservableObject {
                     urlRefresher: {
                         let refreshed = try await YouTubeMusicService.shared.resolveAudioStream(
                             videoId: trackId,
-                            forceRefresh: true
+                            forceRefresh: true,
+                            preferProgressive: true
                         )
                         return (refreshed.url, refreshed.userAgent)
+                    },
+                    onStreamRefused: { [weak self] in
+                        Task { @MainActor [weak self] in
+                            await YouTubeMusicService.shared.markProgressiveRefused()
+                            guard let self, !isPreload, self.currentTrack?.id == trackId else { return }
+                            if self.wantsPlayback && !self.isCrossfading {
+                                self.recoverPlayback(force: true)
+                            }
+                        }
                     }
                 )
             } else {
@@ -816,7 +826,7 @@ final class AudioPlayerEngine: ObservableObject {
                     self.isPreloadingNext = false
                 }
             }
-            guard let media = try? await self.resolvePlayableMedia(for: track, forceRefresh: false) else { return }
+            guard let media = try? await self.resolvePlayableMedia(for: track, forceRefresh: false, isPreload: true) else { return }
             guard gen == self.preloadGeneration, !self.isCrossfading else { return }
             let mediaEpoch = (media.url.host == "127.0.0.1") ? LocalHLSServer.shared.currentEpoch() : nil
 
