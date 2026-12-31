@@ -150,7 +150,7 @@ jobs:
           else
             gh release create "$TAG" "$IPA" \
               --title "Aeri iOS ${TAG}" \
-              --notes "Aeri iOS ${TAG}: Sửa triệt để chạm vào từng câu lời bài hát để tua ngay lập tức (tách ScrollView khỏi TimelineView + dùng nút bấm toàn chiều rộng), sửa lỗi tìm kiếm lời chạy cho bài hát tiếng Việt có '(cùng với ...)' / 'và' / MV dài hơn bản gốc để lời luôn chạy mượt theo nhạc."
+              --notes "Aeri iOS ${TAG}: Tự động phục hồi bộ phát âm thanh nội bộ sau khi khoá màn hình / chạy nền iOS (không còn cần tắt hoàn toàn app mới phát tiếp được), hỗ trợ bấm phát lại ngay từ Màn hình khoá & Trung tâm điều khiển, giữ tác vụ nền khi chuyển bài, và tự phục hồi khi kết nối bị treo hoặc reset dịch vụ âm thanh."
           fi
 
           python3 scripts/update-feed.py "$VER" "$DATE" "$DL_URL" "$SIZE" "$ICON_URL"

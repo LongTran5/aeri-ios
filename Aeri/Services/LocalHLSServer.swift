@@ -278,6 +278,10 @@ private actor OnlineDashProxySession {
         self.urlSession = URLSession(configuration: cfg)
     }
 
+    deinit {
+        urlSession.finishTasksAndInvalidate()
+    }
+
     func fetchInit() async throws -> Data {
         if let cached = initCache { return cached }
         if let existing = initTask { return try await existing.value }
@@ -423,6 +427,9 @@ final class LocalHLSServer: @unchecked Sendable {
     private var listener: NWListener?
     private var listeningPort: UInt16 = 0
     private var isListenerReady: Bool = false
+    private var serverEpoch: Int = 0
+    private var activeHealthCheck: Task<(epoch: Int, restarted: Bool), Never>?
+    private let probeSession: URLSession
 
     private var playlists: [String: Data] = [:]
     private var localFiles: [String: URL] = [:]
@@ -430,11 +437,81 @@ final class LocalHLSServer: @unchecked Sendable {
     private var tokenOrder: [String] = []
     private let maxCachedTokens = 16
 
-    private init() {}
+    private init() {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 1.5
+        cfg.timeoutIntervalForResource = 2.0
+        cfg.waitsForConnectivity = false
+        cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        self.probeSession = URLSession(configuration: cfg)
+    }
+
+    /// Current listener generation; increments every time the loopback listener (re)binds a port.
+    func currentEpoch() -> Int {
+        queue.sync { serverEpoch }
+    }
+
+    /// Verifies the loopback listener actually accepts TCP/HTTP traffic via `/ping`.
+    /// If iOS reclaimed the listening socket while suspended, recycles the listener transparently.
+    func ensureHealthy() async -> (epoch: Int, restarted: Bool) {
+        let task: Task<(epoch: Int, restarted: Bool), Never> = queue.sync {
+            if let existing = activeHealthCheck {
+                return existing
+            }
+            let newTask = Task<(epoch: Int, restarted: Bool), Never> { [self] in
+                defer {
+                    self.queue.sync {
+                        self.activeHealthCheck = nil
+                    }
+                }
+                return await self.performHealthCheck()
+            }
+            activeHealthCheck = newTask
+            return newTask
+        }
+        return await task.value
+    }
+
+    private func performHealthCheck() async -> (epoch: Int, restarted: Bool) {
+        let snap: (port: UInt16, epoch: Int, ready: Bool) = queue.sync {
+            (listeningPort, serverEpoch, isListenerReady && listener != nil)
+        }
+
+        if snap.ready && snap.port > 0,
+           let probeURL = URL(string: "http://127.0.0.1:\(snap.port)/ping") {
+            var req = URLRequest(url: probeURL)
+            req.timeoutInterval = 1.5
+            req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            if let (_, resp) = try? await probeSession.data(for: req),
+               let http = resp as? HTTPURLResponse,
+               http.statusCode == 200 {
+                return (snap.epoch, false)
+            }
+        }
+
+        let oldListener: NWListener? = queue.sync {
+            guard self.serverEpoch == snap.epoch else { return nil }
+            let old = self.listener
+            self.listener = nil
+            self.listeningPort = 0
+            self.isListenerReady = false
+            return old
+        }
+        oldListener?.cancel()
+
+        _ = try? await ensureStarted()
+        let latestEpoch = queue.sync { self.serverEpoch }
+        return (latestEpoch, true)
+    }
+
+    private func ensureHealthyPort() async throws -> UInt16 {
+        _ = await ensureHealthy()
+        return try await ensureStarted()
+    }
 
     /// Proactively ensures the loopback listener is alive (call when app returns to foreground).
     func warmUp() {
-        Task { _ = try? await ensureStarted() }
+        Task { _ = await ensureHealthy() }
     }
 
     /// Registers an online YouTube `itag 140` stream through the unthrottled `&range=` prefetcher proxy.
@@ -446,7 +523,7 @@ final class LocalHLSServer: @unchecked Sendable {
         segments: [DashSegment],
         urlRefresher: StreamURLRefresher? = nil
     ) async throws -> URL {
-        let port = try await ensureStarted()
+        let port = try await ensureHealthyPort()
         let token = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         let m3u8 = DashSidxParser.buildProxiedHLSPlaylist(port: port, token: token, segments: segments)
         let data = Data(m3u8.utf8)
@@ -474,7 +551,7 @@ final class LocalHLSServer: @unchecked Sendable {
 
     /// Registers a direct `.m3u8` playlist (used for tests / non-proxied manifests).
     func registerOnlinePlaylist(m3u8: String) async throws -> URL {
-        let port = try await ensureStarted()
+        let port = try await ensureHealthyPort()
         let token = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         let data = Data(m3u8.utf8)
 
@@ -490,7 +567,7 @@ final class LocalHLSServer: @unchecked Sendable {
 
     /// Registers an offline `ftypdash` `.m4a` file and returns a local HLS v7 `.m3u8` URL.
     func registerLocalDashFile(fileURL: URL, layout: LocalDashLayout) async throws -> URL {
-        let port = try await ensureStarted()
+        let port = try await ensureHealthyPort()
         let token = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         let mediaURI = "http://127.0.0.1:\(port)/file/\(token).m4a"
         let m3u8 = DashSidxParser.buildHLSPlaylist(
@@ -512,12 +589,14 @@ final class LocalHLSServer: @unchecked Sendable {
     }
 
     func stop() {
-        queue.sync {
-            listener?.cancel()
+        let oldListener: NWListener? = queue.sync {
+            let old = listener
             listener = nil
             listeningPort = 0
             isListenerReady = false
+            return old
         }
+        oldListener?.cancel()
     }
 
     // MARK: - Cache Management
@@ -554,10 +633,11 @@ final class LocalHLSServer: @unchecked Sendable {
                     return
                 }
 
-                self.listener?.cancel()
+                let oldListener = self.listener
                 self.listener = nil
                 self.listeningPort = 0
                 self.isListenerReady = false
+                oldListener?.cancel()
 
                 let params = NWParameters.tcp
                 params.allowLocalEndpointReuse = true
@@ -576,19 +656,37 @@ final class LocalHLSServer: @unchecked Sendable {
                     guard let self else { return }
                     switch state {
                     case .ready:
-                        if let port = newListener.port?.rawValue, port > 0 {
+                        if self.listener === newListener, let port = newListener.port?.rawValue, port > 0 {
+                            self.serverEpoch += 1
                             self.listeningPort = port
                             self.isListenerReady = true
                             gate.resume(returning: port)
+                        } else if self.listener !== newListener {
+                            newListener.cancel()
+                            gate.resume(throwing: LocalHLSServerError.failedToBind("superseded"))
                         }
                     case .failed(let err):
-                        self.isListenerReady = false
-                        self.listeningPort = 0
-                        self.listener = nil
+                        if self.listener === newListener {
+                            self.isListenerReady = false
+                            self.listeningPort = 0
+                            self.listener = nil
+                        }
+                        newListener.cancel()
                         gate.resume(throwing: LocalHLSServerError.failedToBind(err.localizedDescription))
+                    case .waiting(let err):
+                        if self.listener === newListener {
+                            self.isListenerReady = false
+                            self.listeningPort = 0
+                            self.listener = nil
+                        }
+                        newListener.cancel()
+                        gate.resume(throwing: LocalHLSServerError.failedToBind("waiting: \(err.localizedDescription)"))
                     case .cancelled:
-                        self.isListenerReady = false
-                        self.listeningPort = 0
+                        if self.listener === newListener {
+                            self.isListenerReady = false
+                            self.listeningPort = 0
+                            self.listener = nil
+                        }
                         gate.resume(throwing: LocalHLSServerError.failedToBind("cancelled"))
                     default:
                         break
@@ -661,6 +759,12 @@ final class LocalHLSServer: @unchecked Sendable {
             }
         }
         let isHead = (method == "HEAD")
+
+        // Route 0: /ping (Fast health probe to detect iOS background socket reclamation)
+        if path == "/ping" {
+            sendSimple(conn: conn, status: "200 OK", contentType: "text/plain", body: Data("ok".utf8))
+            return
+        }
 
         // Route 1: /hls/<token>.m3u8
         if path.hasPrefix("/hls/") && path.hasSuffix(".m3u8") {

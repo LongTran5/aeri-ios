@@ -167,6 +167,25 @@ Task {
         }
         player.pause()
         print("REAL APPLE AVFOUNDATION PASSED: isPlayable=\(isPlayable), duration=\(String(format: "%.3fs", durSec)), itemAudioTracks=\(itemAudioTracks.count), status=readyToPlay, errorLog=0!")
+
+        // 5. Self-healing LocalHLSServer test: verify /ping + recovery after listener stop
+        let healthy = await LocalHLSServer.shared.ensureHealthy()
+        if healthy.restarted || healthy.epoch < 1 {
+            throw NSError(domain: "Verify", code: 13, userInfo: [NSLocalizedDescriptionKey: "ensureHealthy expected healthy server (restarted=false, epoch>=1), got \(healthy)"])
+        }
+        LocalHLSServer.shared.stop()
+        let recovered = await LocalHLSServer.shared.ensureHealthy()
+        if !recovered.restarted || recovered.epoch <= healthy.epoch {
+            throw NSError(domain: "Verify", code: 14, userInfo: [NSLocalizedDescriptionKey: "ensureHealthy failed to restart stopped server: \(recovered) vs \(healthy)"])
+        }
+        let recoveredURL = try await LocalHLSServer.shared.registerLocalDashFile(fileURL: tmpURL, layout: layout)
+        let (recData, recResp) = try await URLSession.shared.data(from: recoveredURL)
+        let recHttp = recResp as? HTTPURLResponse
+        let recText = String(data: recData, encoding: .utf8) ?? ""
+        if recHttp?.statusCode != 200 || !recText.contains("#EXT-X-VERSION:7") {
+            throw NSError(domain: "Verify", code: 15, userInfo: [NSLocalizedDescriptionKey: "recovered server failed to serve HLS m3u8: status=\(recHttp?.statusCode ?? -1)"])
+        }
+        print("SELF-HEALING LOCAL HLS SERVER PASSED: epoch \(healthy.epoch) -> \(recovered.epoch), recovered HLS HTTP 200!")
     } catch {
         state.failure = error.localizedDescription
     }
