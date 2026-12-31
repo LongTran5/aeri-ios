@@ -65,8 +65,15 @@ jobs:
         run: |
           set -euo pipefail
           echo "=== Running native Swift Aeri Link crypto vector tests ==="
-          swiftc -O Aeri/AeriLink/BigUInt.swift Aeri/AeriLink/AeriLinkCrypto.swift scripts/verify-crypto.swift -o /tmp/verify-crypto
-          /tmp/verify-crypto
+          cp scripts/verify-crypto.swift /tmp/main.swift
+          swiftc -O Aeri/AeriLink/BigUInt.swift Aeri/AeriLink/AeriLinkCrypto.swift /tmp/main.swift -o /tmp/verify-crypto 2>&1 | tee swiftc.log || {
+            cat swiftc.log | head -n 30 | while IFS= read -r line; do echo "::error::$line"; done
+            exit 1
+          }
+          /tmp/verify-crypto 2>&1 | tee crypto.log || {
+            cat crypto.log | while IFS= read -r line; do echo "::error::$line"; done
+            exit 1
+          }
 
           echo "=== Compiling Aeri + AeriTests for iOS Simulator SDK ==="
           xcodebuild build-for-testing \
